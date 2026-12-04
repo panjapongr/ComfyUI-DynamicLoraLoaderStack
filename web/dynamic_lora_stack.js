@@ -436,6 +436,51 @@ try {
     setupCanvasClickListener();
 } catch (e) {}
 
+function roundStrength(val) {
+    const num = typeof val === "number" ? val : parseFloat(val);
+    if (!Number.isFinite(num)) return val;
+    const clamped = Math.max(-100, Math.min(100, num));
+    const rounded = Number(clamped.toFixed(2));
+    return rounded === 0 ? 0 : rounded;
+}
+
+function hookStrengthWidget(widget) {
+    if (!widget) return;
+    if (widget.options) {
+        widget.options.round = 0.01;
+        widget.options.precision = 2;
+    }
+    const initRounded = roundStrength(widget.value);
+    if (typeof initRounded === "number" && Number.isFinite(initRounded)) {
+        widget.value = initRounded;
+    }
+    if (widget._dynStrengthHooked) return;
+    widget._dynStrengthHooked = true;
+
+    const origCallback = widget.callback;
+    widget.callback = function (value, ...rest) {
+        const rounded = roundStrength(value !== undefined ? value : widget.value);
+        if (typeof rounded === "number" && Number.isFinite(rounded)) {
+            widget.value = rounded;
+            value = rounded;
+        }
+        if (origCallback) {
+            return origCallback.call(this || widget, value, ...rest);
+        }
+    };
+
+    const origSerialize = widget.serializeValue;
+    widget.serializeValue = function () {
+        const raw = origSerialize ? origSerialize.apply(this || widget, arguments) : widget.value;
+        const rounded = roundStrength(raw);
+        if (typeof rounded === "number" && Number.isFinite(rounded)) {
+            widget.value = rounded;
+            return rounded;
+        }
+        return raw;
+    };
+}
+
 function syncSlots(node, mode) {
     if (!node.widgets) return;
     const countWidget = node.widgets.find((w) => w.name === "lora_count");
@@ -458,13 +503,22 @@ function syncSlots(node, mode) {
 
         if (mode === "single") {
             const strength = node.widgets.find((w) => w.name === `strength_${n}`);
-            if (strength) strength.label = `strength_${n}`;
+            if (strength) {
+                strength.label = `strength_${n}`;
+                hookStrengthWidget(strength);
+            }
             setWidgetVisible(strength, visible);
         } else {
             const strengthModel = node.widgets.find((w) => w.name === `strength_model_${n}`);
             const strengthClip = node.widgets.find((w) => w.name === `strength_clip_${n}`);
-            if (strengthModel) strengthModel.label = `strength_model_${n}`;
-            if (strengthClip) strengthClip.label = `strength_clip_${n}`;
+            if (strengthModel) {
+                strengthModel.label = `strength_model_${n}`;
+                hookStrengthWidget(strengthModel);
+            }
+            if (strengthClip) {
+                strengthClip.label = `strength_clip_${n}`;
+                hookStrengthWidget(strengthClip);
+            }
             setWidgetVisible(strengthModel, visible);
             setWidgetVisible(strengthClip, visible);
         }
@@ -528,7 +582,7 @@ function parsePresetText(presetStr, mode) {
         if (parts.length === 2) {
             const m = parts[1].match(/^strength=([+-]?\d+(?:\.\d+)?)$/);
             if (!m || !validateStrengthPrecision(m[1])) return null;
-            strength = Math.round(parseFloat(m[1]) * 100) / 100;
+            strength = roundStrength(m[1]);
             strengthModel = strength;
             strengthClip = strength;
         } else if (parts.length === 3) {
@@ -536,8 +590,8 @@ function parsePresetText(presetStr, mode) {
             const m2 = parts[2].match(/^(model|clip)=([+-]?\d+(?:\.\d+)?)$/);
             if (!m1 || !m2 || m1[1] === m2[1]) return null;
             if (!validateStrengthPrecision(m1[2]) || !validateStrengthPrecision(m2[2])) return null;
-            const val1 = Math.round(parseFloat(m1[2]) * 100) / 100;
-            const val2 = Math.round(parseFloat(m2[2]) * 100) / 100;
+            const val1 = roundStrength(m1[2]);
+            const val2 = roundStrength(m2[2]);
             if (m1[1] === "model") strengthModel = val1;
             if (m1[1] === "clip") strengthClip = val1;
             if (m2[1] === "model") strengthModel = val2;
@@ -597,16 +651,16 @@ function applySlotsToNode(node, mode, slots) {
         if (mode === "single") {
             const strengthWidget = node.widgets.find((w) => w.name === `strength_${n}`);
             if (strengthWidget) {
-                strengthWidget.value = slot.strength !== undefined ? slot.strength : 1.0;
+                strengthWidget.value = roundStrength(slot.strength !== undefined ? slot.strength : 1.0);
             }
         } else {
             const strengthModelWidget = node.widgets.find((w) => w.name === `strength_model_${n}`);
             const strengthClipWidget = node.widgets.find((w) => w.name === `strength_clip_${n}`);
             if (strengthModelWidget) {
-                strengthModelWidget.value = slot.strength_model !== undefined ? slot.strength_model : 1.0;
+                strengthModelWidget.value = roundStrength(slot.strength_model !== undefined ? slot.strength_model : 1.0);
             }
             if (strengthClipWidget) {
-                strengthClipWidget.value = slot.strength_clip !== undefined ? slot.strength_clip : 1.0;
+                strengthClipWidget.value = roundStrength(slot.strength_clip !== undefined ? slot.strength_clip : 1.0);
             }
         }
     }
@@ -761,6 +815,35 @@ function installHooks(nodeType, mode) {
                 },
             }
         );
+        return r;
+    };
+
+    const onSerialize = nodeType.prototype.onSerialize;
+    nodeType.prototype.onSerialize = function (data) {
+        const r = onSerialize?.apply(this, arguments);
+        if (this.widgets) {
+            let serializedIdx = 0;
+            for (const w of this.widgets) {
+                if (!w) {
+                    serializedIdx++;
+                    continue;
+                }
+                if (w.serialize === false) continue;
+                if (w.name && w.name.startsWith("strength_")) {
+                    const roundedVal = roundStrength(w.value);
+                    if (typeof roundedVal === "number" && Number.isFinite(roundedVal)) {
+                        w.value = roundedVal;
+                    }
+                    if (Array.isArray(data?.widgets_values) && (typeof data.widgets_values[serializedIdx] === "number" || typeof data.widgets_values[serializedIdx] === "string")) {
+                        const serRounded = roundStrength(data.widgets_values[serializedIdx]);
+                        if (typeof serRounded === "number" && Number.isFinite(serRounded)) {
+                            data.widgets_values[serializedIdx] = serRounded;
+                        }
+                    }
+                }
+                serializedIdx++;
+            }
+        }
         return r;
     };
 
