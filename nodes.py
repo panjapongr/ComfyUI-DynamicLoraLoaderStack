@@ -10,6 +10,7 @@ Also supports an optional preset input (`config_loras`) in the same format
 as `loaded_loras` output.
 """
 
+from decimal import Decimal, ROUND_HALF_UP
 import math
 import re
 import folder_paths
@@ -52,6 +53,19 @@ def _get_available_loras_map():
     return mapping, ci_mapping
 
 
+def _round_strength(val):
+    f = float(val)
+    if math.isnan(f) or math.isinf(f):
+        return 0.0
+    if f < -100.0:
+        f = -100.0
+    elif f > 100.0:
+        f = 100.0
+    # Decimal.from_float + ROUND_HALF_UP matches JS Number.prototype.toFixed(2)
+    rounded = float(Decimal.from_float(f).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return 0.0 if rounded == 0.0 else rounded
+
+
 def _validate_strength_value(val_str, line_idx, param_name="strength"):
     try:
         val = float(val_str)
@@ -82,7 +96,7 @@ def _validate_strength_value(val_str, line_idx, param_name="strength"):
             f"Must be a multiple of step 0.01."
         )
 
-    return rounded, None
+    return (0.0 if rounded == 0.0 else rounded), None
 
 
 def _parse_preset(preset_str, is_config=False):
@@ -261,6 +275,7 @@ def _slot_inputs(loras, strength_mode):
                     "min": -100.0,
                     "max": 100.0,
                     "step": 0.01,
+                    "round": 0.01,
                     "tooltip": "Applied to both model and CLIP.",
                 },
             )
@@ -272,6 +287,7 @@ def _slot_inputs(loras, strength_mode):
                     "min": -100.0,
                     "max": 100.0,
                     "step": 0.01,
+                    "round": 0.01,
                     "tooltip": "Model strength only.",
                 },
             )
@@ -282,6 +298,7 @@ def _slot_inputs(loras, strength_mode):
                     "min": -100.0,
                     "max": 100.0,
                     "step": 0.01,
+                    "round": 0.01,
                     "tooltip": "CLIP strength only.",
                 },
             )
@@ -452,7 +469,7 @@ class DynamicLoraLoaderStack:
                     enabled = True
                 lora_name = kwargs.get(f"lora_{n}") or "None"
                 try:
-                    strength = float(kwargs.get(f"strength_{n}", 1.0) or 0.0)
+                    strength = _round_strength(kwargs.get(f"strength_{n}", 1.0) or 0.0)
                 except (TypeError, ValueError):
                     strength = 0.0
 
@@ -594,8 +611,8 @@ class DynamicLoraLoaderStackSplit:
                     enabled = True
                 lora_name = kwargs.get(f"lora_{n}") or "None"
                 try:
-                    strength_model = float(kwargs.get(f"strength_model_{n}", 1.0) or 0.0)
-                    strength_clip = float(kwargs.get(f"strength_clip_{n}", 1.0) or 0.0)
+                    strength_model = _round_strength(kwargs.get(f"strength_model_{n}", 1.0) or 0.0)
+                    strength_clip = _round_strength(kwargs.get(f"strength_clip_{n}", 1.0) or 0.0)
                 except (TypeError, ValueError):
                     continue
 
