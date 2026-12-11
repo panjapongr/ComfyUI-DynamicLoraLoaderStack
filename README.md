@@ -16,7 +16,7 @@ Two nodes ship together. One install from ComfyUI Manager gives you both.
 ## Features
 
 **Toggle a LoRA on or off without setting it to None.**  
-Each slot has an `enabled_NN` checkbox. Uncheck it to skip that LoRA. The dropdown and strengths stay as they are, so you can turn it back on without picking the file again.
+Each slot has an `enabled_NN` checkbox, plus a top-level `toggle_all` switch at the very top of the node (above `lora_count`) to turn all visible slots (`01`..`lora_count`) on or off at once while still letting you toggle individual slots afterward. Uncheck to skip LoRAs without losing your selected files or strengths.
 
 **Dynamic number of LoRA slots.**  
 Type a count in `lora_count`. Default is **5**, range is **1–50**. The node shows only that many selectors and hides the rest. Lowering the count does not wipe the hidden slots.
@@ -86,12 +86,12 @@ You can wire a string in `loaded_loras` format into `config_loras` to drive the 
   - The Single Strength node accepts both formats (if split format `model=X,clip=Y` is provided, it uses the strength from `model`).
   - The Split Strength node accepts both formats (if single format `strength=X` is provided, it assigns both model and CLIP the same value).
 - **Validation**: 
-  - If disconnected or the input string is empty, the node leaves all existing LoRA slots unchanged.
+  - If disconnected, or if the input string is empty, blank, or whitespace-only, it is treated as not connected and leaves `toggle_all` and all existing manual LoRA slots unchanged.
   - If connected and provided with text, `config_loras` requires a minimum of 1 LoRA (e.g. `1 loaded:\n...`).
   - If the header count does not match the number of LoRA lines, if lines are malformed, or if strengths are invalid, out of range [-100.0, 100.0], or exceed 2 decimal places (step 0.01), an error is raised and the workflow will not run.
 - **Security**: LoRA names are strictly inspected to disallow directory traversal (`..`), absolute paths, null bytes, and dangerous injection characters.
 - **Missing LoRAs**: If a LoRA in the preset is not installed, it is safely skipped.
-- **UI Synchronization**: Connecting a preset string (from a Primitive or Text node) or running the workflow automatically updates the node widgets (`lora_count`, dropdown selectors, and strength values) on the canvas to match the preset.
+- **Top Priority & UI Synchronization**: When wired with a non-empty preset, `config_loras` takes top priority over `toggle_all` and manual slot widgets. Connecting a preset string (from a Primitive or Text node) or running the workflow automatically updates the node widgets (`toggle_all`, `lora_count`, `enabled_NN`, dropdown selectors, and strength values) on the canvas to match the preset.
 - **Cross-Platform Compatibility**: Fully compatible with all operating systems supported by ComfyUI (Windows, Linux, macOS). Supports both `/` and `\` path separators, all line endings (CRLF, LF, CR), case-insensitive fallback matching (e.g. sharing workflows from Windows to Linux), and international UTF-8 filenames.
 - **Dropdown Auto-Focus & Highlight**: Opening any LoRA dropdown automatically scrolls to and visibly highlights the currently selected LoRA with an accent color. If the LoRA cannot be found or the slot is unselected (e.g. `None`), it safely does nothing without error.
 - **Context Menu Options**: Right-clicking the node provides **"Apply Preset from Clipboard"** and **"Apply Preset from Text..."** to quickly populate node widgets directly from copied presets.

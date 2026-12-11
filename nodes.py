@@ -22,6 +22,24 @@ except Exception:
     PromptServer = None
 
 MAX_LORAS = 50
+MAX_PRESET_CHARS = 100_000
+MAX_CHAINED_LORAS = 500
+
+_UNSAFE_LORA_RE = re.compile(r'[;&|`$<>"*?\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
+
+
+def _is_unsafe_lora_name(lora_name):
+    if not lora_name or not isinstance(lora_name, str):
+        return True
+    if (
+        len(lora_name) > 1024
+        or ".." in lora_name
+        or lora_name.startswith(("/", "\\", ".", "~"))
+        or ":" in lora_name
+        or _UNSAFE_LORA_RE.search(lora_name)
+    ):
+        return True
+    return False
 
 
 def _lora_list():
@@ -53,6 +71,27 @@ def _get_available_loras_map():
     return mapping, ci_mapping
 
 
+def _normalize_count(val):
+    try:
+        f = float(val)
+        if math.isnan(f) or math.isinf(f):
+            return 5
+        c = int(Decimal.from_float(f).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    except (TypeError, ValueError):
+        return 5
+    return max(1, min(MAX_LORAS, c))
+
+
+def _normalize_bool(val, default=True):
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() not in ("false", "0", "off", "no", "")
+    return bool(val)
+
+
 def _round_strength(val):
     f = float(val)
     if math.isnan(f) or math.isinf(f):
@@ -66,9 +105,15 @@ def _round_strength(val):
     return 0.0 if rounded == 0.0 else rounded
 
 
+_STRENGTH_STR_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+
+
 def _validate_strength_value(val_str, line_idx, param_name="strength"):
+    stripped = str(val_str).strip() if val_str is not None else ""
+    if not _STRENGTH_STR_RE.match(stripped):
+        return None, f"Invalid {param_name} value '{val_str}' on line {line_idx}: not a valid decimal number."
     try:
-        val = float(val_str)
+        val = float(stripped)
         if math.isnan(val) or math.isinf(val):
             raise ValueError()
     except (ValueError, TypeError):
@@ -110,7 +155,11 @@ def _parse_preset(preset_str, is_config=False):
     """
     if preset_str is None:
         return None, None
-    raw = str(preset_str).strip()
+    if isinstance(preset_str, str) and len(preset_str) > MAX_PRESET_CHARS:
+        return None, f"Preset input exceeds maximum allowed length ({MAX_PRESET_CHARS} characters)."
+    raw = str(preset_str).replace("\ufeff", "").strip()
+    if len(raw) > MAX_PRESET_CHARS:
+        return None, f"Preset input exceeds maximum allowed length ({MAX_PRESET_CHARS} characters)."
     if not raw:
         return None, None
 
@@ -145,6 +194,10 @@ def _parse_preset(preset_str, is_config=False):
             f"Invalid config_loras: minimum config_loras is 1 LoRA (declared {declared_count}). "
             f"Leave it empty or disconnected to keep existing LoRAs."
         )
+    if declared_count > MAX_CHAINED_LORAS:
+        return None, (
+            f"Preset declares {declared_count} LoRAs, exceeding maximum allowed ({MAX_CHAINED_LORAS})."
+        )
 
     lora_lines = lines[1:]
 
@@ -170,15 +223,8 @@ def _parse_preset(preset_str, is_config=False):
             )
 
         lora_name = parts[0]
-        # Security validation on lora_name (prevent path traversal, null bytes, shell injections)
-        if (
-            not lora_name
-            or ".." in lora_name
-            or lora_name.startswith(("/", "\\", ".", "~"))
-            or ":" in lora_name
-            or any(ord(c) < 32 or ord(c) == 127 for c in lora_name)
-            or re.search(r'[;&|`$<>"*?]', lora_name)
-        ):
+        # Security validation on lora_name (prevent path traversal, null/control/bidi bytes, shell injections)
+        if _is_unsafe_lora_name(lora_name):
             return None, (
                 f"Security check failed on line {idx}: LoRA name '{lora_name}' "
                 f"contains unsafe characters or directory traversal."
@@ -309,17 +355,6 @@ def _base_inputs():
     loras = _lora_list()
     required = {
         "model": ("MODEL",),
-        "lora_count": (
-            "INT",
-            {
-                "default": 5,
-                "min": 1,
-                "max": MAX_LORAS,
-                "step": 1,
-                "display": "number",
-                "tooltip": "How many LoRA selectors to show and consider. Default 5, max 50.",
-            },
-        ),
     }
     optional = {
         "clip": (
@@ -340,11 +375,66 @@ def _base_inputs():
                 "tooltip": "Wire the previous node's loaded_loras here so this output includes the whole chain.",
             },
         ),
+        "toggle_all": (
+            "BOOLEAN",
+            {
+                "default": True,
+                "label_on": "on",
+                "label_off": "off",
+                "tooltip": "Turn all visible LoRA slots (01..lora_count) on or off.",
+            },
+        ),
+        "lora_count": (
+            "INT",
+            {
+                "default": 5,
+                "min": 1,
+                "max": MAX_LORAS,
+                "step": 1,
+                "display": "number",
+                "tooltip": "How many LoRA selectors to show and consider. Default 5, max 50.",
+            },
+        ),
     }
     hidden = {
         "unique_id": "UNIQUE_ID",
     }
     return required, optional, hidden, loras
+
+
+def _validate_manual_slot_loras(kwargs, strength_mode="single", has_active_config=False):
+    available, ci_available = _get_available_loras_map()
+    count = _normalize_count(kwargs.get("lora_count", 5))
+    toggle_all = _normalize_bool(kwargs.get("toggle_all", True), default=True)
+
+    for i in range(1, MAX_LORAS + 1):
+        n = f"{i:02d}"
+        lora_val = kwargs.get(f"lora_{n}")
+        if not isinstance(lora_val, str) or not lora_val or lora_val == "None":
+            continue
+        if _is_unsafe_lora_name(lora_val):
+            return f"Security check failed on lora_{n}: '{lora_val}' contains unsafe characters or directory traversal."
+        if not has_active_config and toggle_all and i <= count:
+            if _normalize_bool(kwargs.get(f"enabled_{n}", True), default=True):
+                if strength_mode == "single":
+                    try:
+                        s = _round_strength(kwargs.get(f"strength_{n}", 1.0) or 0.0)
+                    except (TypeError, ValueError):
+                        s = 0.0
+                    if s == 0.0:
+                        continue
+                else:
+                    try:
+                        sm = _round_strength(kwargs.get(f"strength_model_{n}", 1.0) or 0.0)
+                        sc = _round_strength(kwargs.get(f"strength_clip_{n}", 1.0) or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if sm == 0.0 and sc == 0.0:
+                        continue
+                canonical = available.get(lora_val) or ci_available.get(lora_val.lower())
+                if not canonical or canonical == "None":
+                    return f"lora_{n}: '{lora_val}' is not in ComfyUI's available LoRAs list."
+    return True
 
 
 class DynamicLoraLoaderStack:
@@ -358,11 +448,13 @@ class DynamicLoraLoaderStack:
 
     @classmethod
     def VALIDATE_INPUTS(cls, **kwargs):
+        has_active_config = False
         config_loras = kwargs.get("config_loras")
         if config_loras is None:
             config_loras = kwargs.get("load_loras") or kwargs.get("loaded_loras")
         if config_loras is not None and isinstance(config_loras, str):
-            if config_loras.strip():
+            if config_loras.replace("\ufeff", "").strip():
+                has_active_config = True
                 _, err = _parse_preset(config_loras, is_config=True)
                 if err:
                     return f"config_loras error: {err}"
@@ -373,6 +465,10 @@ class DynamicLoraLoaderStack:
                 _, err = _parse_preset(prev_loaded, is_config=False)
                 if err:
                     return f"prev_loaded_loras error: {err}"
+
+        slot_check = _validate_manual_slot_loras(kwargs, strength_mode="single", has_active_config=has_active_config)
+        if slot_check is not True:
+            return slot_check
 
         return True
 
@@ -389,7 +485,7 @@ class DynamicLoraLoaderStack:
     def load_loras(
         self,
         model,
-        lora_count,
+        lora_count=5,
         clip=None,
         prev_loaded_loras=None,
         config_loras=None,
@@ -456,28 +552,32 @@ class DynamicLoraLoaderStack:
                 except Exception:
                     pass
         else:
-            try:
-                count = int(lora_count)
-            except (TypeError, ValueError):
-                count = 5
-            count = max(1, min(MAX_LORAS, count))
+            toggle_all = _normalize_bool(kwargs.get("toggle_all", True), default=True)
+            if toggle_all:
+                available, ci_available = _get_available_loras_map()
+                count = _normalize_count(lora_count)
 
-            for i in range(1, count + 1):
-                n = f"{i:02d}"
-                enabled = kwargs.get(f"enabled_{n}", True)
-                if enabled is None:
-                    enabled = True
-                lora_name = kwargs.get(f"lora_{n}") or "None"
-                try:
-                    strength = _round_strength(kwargs.get(f"strength_{n}", 1.0) or 0.0)
-                except (TypeError, ValueError):
-                    strength = 0.0
+                for i in range(1, count + 1):
+                    n = f"{i:02d}"
+                    enabled = _normalize_bool(kwargs.get(f"enabled_{n}", True), default=True)
+                    lora_name = kwargs.get(f"lora_{n}") or "None"
+                    try:
+                        strength = _round_strength(kwargs.get(f"strength_{n}", 1.0) or 0.0)
+                    except (TypeError, ValueError):
+                        strength = 0.0
 
-                if not enabled or lora_name == "None" or strength == 0.0:
-                    continue
+                    if not enabled or lora_name == "None" or strength == 0.0:
+                        continue
+                    if _is_unsafe_lora_name(lora_name):
+                        raise ValueError(
+                            f"Security check failed on lora_{n}: '{lora_name}' contains unsafe characters or directory traversal."
+                        )
+                    canonical_name = available.get(lora_name) or ci_available.get(lora_name.lower())
+                    if not canonical_name or canonical_name == "None":
+                        raise ValueError(f"lora_{n}: '{lora_name}' is not in ComfyUI's available LoRAs list.")
 
-                model, clip = loader.load_lora(model, clip, lora_name, strength, strength)
-                applied.append(f"{lora_name},strength={strength:g}")
+                    model, clip = loader.load_lora(model, clip, canonical_name, strength, strength)
+                    applied.append(f"{canonical_name},strength={strength:g}")
 
         return (model, clip, _merge_loaded(prev_loaded, applied))
 
@@ -493,11 +593,13 @@ class DynamicLoraLoaderStackSplit:
 
     @classmethod
     def VALIDATE_INPUTS(cls, **kwargs):
+        has_active_config = False
         config_loras = kwargs.get("config_loras")
         if config_loras is None:
             config_loras = kwargs.get("load_loras") or kwargs.get("loaded_loras")
         if config_loras is not None and isinstance(config_loras, str):
-            if config_loras.strip():
+            if config_loras.replace("\ufeff", "").strip():
+                has_active_config = True
                 _, err = _parse_preset(config_loras, is_config=True)
                 if err:
                     return f"config_loras error: {err}"
@@ -508,6 +610,10 @@ class DynamicLoraLoaderStackSplit:
                 _, err = _parse_preset(prev_loaded, is_config=False)
                 if err:
                     return f"prev_loaded_loras error: {err}"
+
+        slot_check = _validate_manual_slot_loras(kwargs, strength_mode="split", has_active_config=has_active_config)
+        if slot_check is not True:
+            return slot_check
 
         return True
 
@@ -524,7 +630,7 @@ class DynamicLoraLoaderStackSplit:
     def load_loras(
         self,
         model,
-        lora_count,
+        lora_count=5,
         clip=None,
         prev_loaded_loras=None,
         config_loras=None,
@@ -598,35 +704,39 @@ class DynamicLoraLoaderStackSplit:
                 except Exception:
                     pass
         else:
-            try:
-                count = int(lora_count)
-            except (TypeError, ValueError):
-                count = 5
-            count = max(1, min(MAX_LORAS, count))
+            toggle_all = _normalize_bool(kwargs.get("toggle_all", True), default=True)
+            if toggle_all:
+                available, ci_available = _get_available_loras_map()
+                count = _normalize_count(lora_count)
 
-            for i in range(1, count + 1):
-                n = f"{i:02d}"
-                enabled = kwargs.get(f"enabled_{n}", True)
-                if enabled is None:
-                    enabled = True
-                lora_name = kwargs.get(f"lora_{n}") or "None"
-                try:
-                    strength_model = _round_strength(kwargs.get(f"strength_model_{n}", 1.0) or 0.0)
-                    strength_clip = _round_strength(kwargs.get(f"strength_clip_{n}", 1.0) or 0.0)
-                except (TypeError, ValueError):
-                    continue
+                for i in range(1, count + 1):
+                    n = f"{i:02d}"
+                    enabled = _normalize_bool(kwargs.get(f"enabled_{n}", True), default=True)
+                    lora_name = kwargs.get(f"lora_{n}") or "None"
+                    try:
+                        strength_model = _round_strength(kwargs.get(f"strength_model_{n}", 1.0) or 0.0)
+                        strength_clip = _round_strength(kwargs.get(f"strength_clip_{n}", 1.0) or 0.0)
+                    except (TypeError, ValueError):
+                        continue
 
-                if not enabled or lora_name == "None":
-                    continue
-                if strength_model == 0.0 and strength_clip == 0.0:
-                    continue
+                    if not enabled or lora_name == "None":
+                        continue
+                    if strength_model == 0.0 and strength_clip == 0.0:
+                        continue
+                    if _is_unsafe_lora_name(lora_name):
+                        raise ValueError(
+                            f"Security check failed on lora_{n}: '{lora_name}' contains unsafe characters or directory traversal."
+                        )
+                    canonical_name = available.get(lora_name) or ci_available.get(lora_name.lower())
+                    if not canonical_name or canonical_name == "None":
+                        raise ValueError(f"lora_{n}: '{lora_name}' is not in ComfyUI's available LoRAs list.")
 
-                model, clip = loader.load_lora(
-                    model, clip, lora_name, strength_model, strength_clip
-                )
-                applied.append(
-                    f"{lora_name},model={strength_model:g},clip={strength_clip:g}"
-                )
+                    model, clip = loader.load_lora(
+                        model, clip, canonical_name, strength_model, strength_clip
+                    )
+                    applied.append(
+                        f"{canonical_name},model={strength_model:g},clip={strength_clip:g}"
+                    )
 
         return (model, clip, _merge_loaded(prev_loaded, applied))
 
