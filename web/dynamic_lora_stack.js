@@ -51,8 +51,12 @@ function setWidgetVisible(widget, visible) {
 
 let activeLoraContext = null;
 
+function isLoraSlotWidget(w) {
+    return Boolean(w && typeof w.name === "string" && /^lora_\d+$/.test(w.name));
+}
+
 function trackLoraWidgetClick(widget, node) {
-    if (!widget || !widget.name || !widget.name.startsWith("lora_")) return;
+    if (!isLoraSlotWidget(widget)) return;
     activeLoraContext = {
         widget,
         node,
@@ -108,20 +112,40 @@ function hookCanvasProcessNodeWidgets() {
     const origProcess = CanvasClass.prototype.processNodeWidgets;
     if (origProcess) {
         CanvasClass.prototype.processNodeWidgets = function (node, pos, event, activeWidget) {
-            try {
-                if (
-                    node &&
-                    node.widgets &&
-                    NODES[node.comfyClass || node.type] &&
-                    (!event || event.type === "pointerdown" || event.type === "mousedown")
-                ) {
-                    const w = activeWidget || findWidgetAtPos(node, pos);
-                    if (w && w.name && w.name.startsWith("lora_")) {
+            const isTrackedEvent = Boolean(
+                node &&
+                node.widgets &&
+                (NODES[node.comfyClass] || NODES[node.type]) &&
+                (!event || (event.type !== "pointermove" && event.type !== "mousemove" && event.type !== "wheel" && event.button !== 2))
+            );
+            if (isTrackedEvent) {
+                try {
+                    let w = activeWidget;
+                    if (!w && pos) {
+                        const yPos = Array.isArray(pos)
+                            ? pos[1]
+                            : (pos && typeof pos.y === "number" ? pos.y : pos?.[1]);
+                        if (typeof yPos === "number") {
+                            if (node.pos && typeof node.pos[1] === "number") {
+                                w = findWidgetAtPos(node, [0, yPos - node.pos[1]]);
+                            }
+                            if (!w) {
+                                w = findWidgetAtPos(node, [0, yPos]);
+                            }
+                        }
+                    }
+                    if (isLoraSlotWidget(w)) {
                         trackLoraWidgetClick(w, node);
                     }
-                }
-            } catch (e) {}
-            return origProcess.apply(this, arguments);
+                } catch (e) {}
+            }
+            const res = origProcess.apply(this, arguments);
+            if (isTrackedEvent && isLoraSlotWidget(res)) {
+                try {
+                    trackLoraWidgetClick(res, node);
+                } catch (e) {}
+            }
+            return res;
         };
     }
 }
@@ -131,8 +155,10 @@ function setupCanvasClickListener() {
     if (!canvasEl || canvasEl._dynListenerHooked) return;
     canvasEl._dynListenerHooked = true;
 
-    canvasEl.addEventListener("mousedown", (e) => {
+    const downEvent = typeof PointerEvent !== "undefined" ? "pointerdown" : "mousedown";
+    canvasEl.addEventListener(downEvent, (e) => {
         try {
+            if (e && e.button === 2) return;
             const canvas = app.canvas;
             if (!canvas) return;
             const gm = canvas.graph_mouse;
@@ -141,7 +167,7 @@ function setupCanvasClickListener() {
             const nodes = canvas.graph?._nodes;
             if (!nodes) return;
             for (const node of nodes) {
-                if (!node || !NODES[node.comfyClass || node.type]) continue;
+                if (!node || !(NODES[node.comfyClass] || NODES[node.type])) continue;
                 if (!node.pos || !node.size) continue;
                 if (
                     gm[0] >= node.pos[0] &&
@@ -151,7 +177,7 @@ function setupCanvasClickListener() {
                 ) {
                     const localY = gm[1] - node.pos[1];
                     const w = findWidgetAtPos(node, [0, localY]);
-                    if (w && w.name && w.name.startsWith("lora_")) {
+                    if (isLoraSlotWidget(w)) {
                         trackLoraWidgetClick(w, node);
                     }
                     break;
@@ -177,13 +203,14 @@ function hookLoraWidget(widget, node) {
 let highlightStylesInjected = false;
 
 function injectHighlightStyles() {
-    if (highlightStylesInjected || typeof document === "undefined") return;
+    if (typeof document === "undefined") return;
     const styleId = "dyn-lora-stack-menu-styles";
     try {
         if (document.getElementById(styleId)) {
             highlightStylesInjected = true;
             return;
         }
+        highlightStylesInjected = false;
         const style = document.createElement("style");
         style.id = styleId;
         style.textContent = `
@@ -248,6 +275,46 @@ function clearEntryHighlight(el) {
     } catch (e) {}
 }
 
+function findScrollParent(targetEntry, root) {
+    let scrollParent = targetEntry?.parentElement;
+    while (scrollParent && scrollParent !== document.body && scrollParent !== root) {
+        try {
+            const overflowY = window.getComputedStyle(scrollParent).overflowY;
+            if (overflowY === "auto" || overflowY === "scroll") {
+                break;
+            }
+        } catch (e) {
+            break;
+        }
+        scrollParent = scrollParent.parentElement;
+    }
+    if (!scrollParent || scrollParent === document.body) {
+        scrollParent = root;
+    }
+    return scrollParent;
+}
+
+function isEntryVisibleInScroll(entry, container) {
+    if (!entry || !container) return false;
+    if (!(container.scrollHeight > container.clientHeight)) return true;
+    try {
+        if (
+            typeof entry.getBoundingClientRect === "function" &&
+            typeof container.getBoundingClientRect === "function"
+        ) {
+            const er = entry.getBoundingClientRect();
+            const cr = container.getBoundingClientRect();
+            if (cr.height > 0 && er.height > 0) {
+                return er.top >= cr.top && er.bottom <= cr.bottom;
+            }
+        }
+    } catch (e) {}
+    const top = entry.offsetTop;
+    const height = entry.offsetHeight || 20;
+    const viewTop = container.scrollTop;
+    return top >= viewTop && top + height <= viewTop + container.clientHeight;
+}
+
 function focusSelectedOption(menu, targetValue, isRetry = false) {
     if (!menu || !menu.root || !targetValue) return;
     const root = menu.root;
@@ -257,18 +324,6 @@ function focusSelectedOption(menu, targetValue, isRetry = false) {
 
     try {
         injectHighlightStyles();
-
-        // Fast path on retries: if previously matched entry is still attached, highlighted, and scrolled after layout, skip DOM scan
-        if (
-            isRetry &&
-            menu._dynScrolledAfterLayout &&
-            menu._dynFocusedEntry &&
-            menu._dynFocusedEntry.isConnected !== false &&
-            root.contains(menu._dynFocusedEntry) &&
-            menu._dynFocusedEntry.classList.contains("dyn-selected")
-        ) {
-            return;
-        }
 
         let targetEntry = null;
         if (
@@ -331,31 +386,25 @@ function focusSelectedOption(menu, targetValue, isRetry = false) {
         }
 
         if (targetEntry) {
-            // Clear highlight only on previously highlighted entries (O(1) instead of scanning all siblings)
-            const prevHighlighted = root.querySelectorAll(".dyn-selected, .selected, .highlighted");
-            for (const el of prevHighlighted) {
-                if (el !== targetEntry) {
-                    clearEntryHighlight(el);
+            const alreadyHighlighted = targetEntry.classList.contains("dyn-selected");
+            const scrollParent = findScrollParent(targetEntry, root);
+
+            // Fast path on retries: if already highlighted and still visible inside scroll viewport, skip DOM writes & reflow
+            if (isRetry && menu._dynScrolledAfterLayout && alreadyHighlighted && isEntryVisibleInScroll(targetEntry, scrollParent)) {
+                return;
+            }
+
+            if (!alreadyHighlighted) {
+                // Clear highlight only on previously highlighted entries (O(1) instead of scanning all siblings)
+                const prevHighlighted = root.querySelectorAll(".dyn-selected, .selected, .highlighted");
+                for (const el of prevHighlighted) {
+                    if (el !== targetEntry) {
+                        clearEntryHighlight(el);
+                    }
                 }
             }
 
             // Scroll target into view
-            let scrollParent = targetEntry.parentElement;
-            while (scrollParent && scrollParent !== document.body && scrollParent !== root) {
-                try {
-                    const overflowY = window.getComputedStyle(scrollParent).overflowY;
-                    if (overflowY === "auto" || overflowY === "scroll") {
-                        break;
-                    }
-                } catch (e) {
-                    break;
-                }
-                scrollParent = scrollParent.parentElement;
-            }
-            if (!scrollParent || scrollParent === document.body) {
-                scrollParent = root;
-            }
-
             if (scrollParent && scrollParent.scrollHeight > scrollParent.clientHeight) {
                 const targetTop = targetEntry.offsetTop;
                 const parentHeight = scrollParent.clientHeight;
@@ -370,7 +419,7 @@ function focusSelectedOption(menu, targetValue, isRetry = false) {
                 });
             }
 
-            if (!targetEntry.classList.contains("dyn-selected")) {
+            if (!alreadyHighlighted) {
                 // Apply highlight classes and inline styles for maximum compatibility
                 targetEntry.classList.add("dyn-selected", "selected", "highlighted");
                 try {
@@ -387,7 +436,7 @@ function focusSelectedOption(menu, targetValue, isRetry = false) {
             }
 
             menu._dynFocusedEntry = targetEntry;
-            if (isRetry && root.offsetHeight !== 0) {
+            if (isRetry && (root.offsetHeight !== 0 || (scrollParent && scrollParent.scrollHeight > scrollParent.clientHeight))) {
                 menu._dynScrolledAfterLayout = true;
             }
 
@@ -425,13 +474,16 @@ function installContextMenuFocusHook() {
 
             if (!targetValue && options && options.event) {
                 const canvas = app.canvas || (typeof LGraphCanvas !== "undefined" && LGraphCanvas.active_canvas);
-                const currNode = canvas?.current_node || canvas?.node_over || canvas?.selected_nodes?.[0];
-                if (currNode && NODES[currNode.comfyClass || currNode.type] && currNode.pos) {
+                const firstSelected = canvas?.selected_nodes
+                    ? (Array.isArray(canvas.selected_nodes) ? canvas.selected_nodes[0] : Object.values(canvas.selected_nodes)[0])
+                    : null;
+                const currNode = canvas?.current_node || canvas?.node_over || firstSelected;
+                if (currNode && (NODES[currNode.comfyClass] || NODES[currNode.type]) && currNode.pos) {
                     const gm = canvas.graph_mouse;
                     if (gm) {
                         const localY = gm[1] - currNode.pos[1];
                         const w = findWidgetAtPos(currNode, [0, localY]);
-                        if (w && w.name && w.name.startsWith("lora_")) {
+                        if (isLoraSlotWidget(w)) {
                             targetValue = w.value;
                         }
                     }
@@ -1271,7 +1323,7 @@ function installHooks(nodeType, mode) {
         try {
             if (this.widgets && pos) {
                 for (const w of this.widgets) {
-                    if (!w || !w.name || !w.name.startsWith("lora_") || w.hidden) continue;
+                    if (!isLoraSlotWidget(w) || w.hidden) continue;
                     if (w.last_y != null) {
                         const h = w.computeSize ? w.computeSize()[1] : (typeof LiteGraph !== "undefined" ? LiteGraph.NODE_WIDGET_HEIGHT : 20);
                         if (pos[1] >= w.last_y && pos[1] <= w.last_y + (h || 20)) {
@@ -1489,6 +1541,12 @@ app.registerExtension({
     nodeCreated(node) {
         const mode = NODES[node.comfyClass];
         if (!mode) return;
+        try {
+            injectHighlightStyles();
+            installContextMenuFocusHook();
+            hookCanvasProcessNodeWidgets();
+            setupCanvasClickListener();
+        } catch (e) {}
         hookNodeConfigure(node, mode);
         hookCount(node, mode);
         syncSlots(node, mode);
