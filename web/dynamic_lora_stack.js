@@ -55,12 +55,13 @@ function isLoraSlotWidget(w) {
     return Boolean(w && typeof w.name === "string" && /^lora_\d+$/.test(w.name));
 }
 
-function trackLoraWidgetClick(widget, node) {
+function trackLoraWidgetClick(widget, node, exact = false) {
     if (!isLoraSlotWidget(widget)) return;
     activeLoraContext = {
         widget,
         node,
         value: widget.value,
+        exact: Boolean(exact),
         time: Date.now(),
     };
 }
@@ -104,6 +105,31 @@ function findWidgetAtPos(node, pos) {
     return closest;
 }
 
+function getEventGraphPos(event, canvas) {
+    if (event && typeof event.canvasX === "number" && typeof event.canvasY === "number") {
+        return [event.canvasX, event.canvasY];
+    }
+    if (event && canvas && typeof canvas.convertEventToCanvasOffset === "function") {
+        try {
+            const pt = canvas.convertEventToCanvasOffset(event);
+            if (pt && typeof pt[0] === "number" && typeof pt[1] === "number") {
+                return pt;
+            }
+        } catch (e) {}
+    }
+    return null;
+}
+
+function isPointInsideNode(node, gx, gy) {
+    if (!node || !node.pos || !node.size) return false;
+    return (
+        gx >= node.pos[0] &&
+        gx <= node.pos[0] + node.size[0] &&
+        gy >= node.pos[1] &&
+        gy <= node.pos[1] + node.size[1]
+    );
+}
+
 function hookCanvasProcessNodeWidgets() {
     const CanvasClass = typeof LGraphCanvas !== "undefined" ? LGraphCanvas : (app.canvas ? app.canvas.constructor : null);
     if (!CanvasClass || !CanvasClass.prototype || CanvasClass.prototype._dynWidgetHooked) return;
@@ -112,40 +138,52 @@ function hookCanvasProcessNodeWidgets() {
     const origProcess = CanvasClass.prototype.processNodeWidgets;
     if (origProcess) {
         CanvasClass.prototype.processNodeWidgets = function (node, pos, event, activeWidget) {
-            const isTrackedEvent = Boolean(
-                node &&
-                node.widgets &&
-                (NODES[node.comfyClass] || NODES[node.type]) &&
-                (!event || (event.type !== "pointermove" && event.type !== "mousemove" && event.type !== "wheel" && event.button !== 2))
+            const isClickEvent = !event || (
+                event.type !== "pointermove" &&
+                event.type !== "mousemove" &&
+                event.type !== "wheel" &&
+                event.button !== 2
             );
-            if (isTrackedEvent) {
-                try {
-                    let w = activeWidget;
-                    if (!w && pos) {
-                        const yPos = Array.isArray(pos)
-                            ? pos[1]
-                            : (pos && typeof pos.y === "number" ? pos.y : pos?.[1]);
-                        if (typeof yPos === "number") {
-                            if (node.pos && typeof node.pos[1] === "number") {
-                                w = findWidgetAtPos(node, [0, yPos - node.pos[1]]);
-                            }
-                            if (!w) {
-                                w = findWidgetAtPos(node, [0, yPos]);
+            const isStackNode = Boolean(node && node.widgets && (NODES[node.comfyClass] || NODES[node.type]));
+
+            if (isClickEvent) {
+                if (!isStackNode) {
+                    // Clicking any other node clears any leftover LoRA context immediately
+                    activeLoraContext = null;
+                } else {
+                    try {
+                        let w = activeWidget;
+                        if (!w) {
+                            const evPos = getEventGraphPos(event, this);
+                            const rawY = evPos
+                                ? evPos[1]
+                                : (Array.isArray(pos) ? pos[1] : (pos && typeof pos.y === "number" ? pos.y : pos?.[1]));
+                            if (typeof rawY === "number") {
+                                if (node.pos && typeof node.pos[1] === "number") {
+                                    w = findWidgetAtPos(node, [0, rawY - node.pos[1]]);
+                                }
+                                if (!w && !evPos) {
+                                    w = findWidgetAtPos(node, [0, rawY]);
+                                }
                             }
                         }
-                    }
-                    if (isLoraSlotWidget(w)) {
-                        trackLoraWidgetClick(w, node);
-                    }
-                } catch (e) {}
+                        if (isLoraSlotWidget(w)) {
+                            trackLoraWidgetClick(w, node, Boolean(activeWidget));
+                        } else {
+                            // Clicked a non-LoRA widget on this node -> clear stale slot context
+                            activeLoraContext = null;
+                        }
+                    } catch (e) {}
+                }
             }
-            const res = origProcess.apply(this, arguments);
-            if (isTrackedEvent && isLoraSlotWidget(res)) {
-                try {
-                    trackLoraWidgetClick(res, node);
-                } catch (e) {}
+
+            try {
+                return origProcess.apply(this, arguments);
+            } finally {
+                if (isClickEvent && event && (event.type === "pointerup" || event.type === "mouseup" || event.type === "click")) {
+                    activeLoraContext = null;
+                }
             }
-            return res;
         };
     }
 }
@@ -161,27 +199,28 @@ function setupCanvasClickListener() {
             if (e && e.button === 2) return;
             const canvas = app.canvas;
             if (!canvas) return;
-            const gm = canvas.graph_mouse;
+            // Use live event-to-canvas coordinates (never stale canvas.graph_mouse in capture phase)
+            const gm = getEventGraphPos(e, canvas);
             if (!gm) return;
 
             const nodes = canvas.graph?._nodes;
             if (!nodes) return;
-            for (const node of nodes) {
-                if (!node || !(NODES[node.comfyClass] || NODES[node.type])) continue;
-                if (!node.pos || !node.size) continue;
-                if (
-                    gm[0] >= node.pos[0] &&
-                    gm[0] <= node.pos[0] + node.size[0] &&
-                    gm[1] >= node.pos[1] &&
-                    gm[1] <= node.pos[1] + node.size[1]
-                ) {
+            let matchedLora = false;
+            for (let i = nodes.length - 1; i >= 0; i--) {
+                const node = nodes[i];
+                if (!node || !isPointInsideNode(node, gm[0], gm[1])) continue;
+                if (NODES[node.comfyClass] || NODES[node.type]) {
                     const localY = gm[1] - node.pos[1];
                     const w = findWidgetAtPos(node, [0, localY]);
                     if (isLoraSlotWidget(w)) {
                         trackLoraWidgetClick(w, node);
+                        matchedLora = true;
                     }
-                    break;
                 }
+                break;
+            }
+            if (!matchedLora) {
+                activeLoraContext = null;
             }
         } catch (err) {}
     }, true);
@@ -191,13 +230,39 @@ function hookLoraWidget(widget, node) {
     if (!widget || widget._dynFocusHooked) return;
     widget._dynFocusHooked = true;
 
-    const origMouse = widget.mouse;
-    widget.mouse = function (event, pos, nodeRef) {
-        trackLoraWidgetClick(widget, nodeRef || node);
-        if (origMouse) {
-            return origMouse.apply(this, arguments);
-        }
-    };
+    if (typeof widget.onClick === "function") {
+        const origOnClick = widget.onClick;
+        widget.onClick = function () {
+            trackLoraWidgetClick(widget, node, true);
+            try {
+                return origOnClick.apply(this, arguments);
+            } finally {
+                activeLoraContext = null;
+            }
+        };
+    }
+
+    if (typeof widget.mouse === "function") {
+        const origMouse = widget.mouse;
+        widget.mouse = function (event, pos, nodeRef) {
+            const isClick =
+                !event ||
+                (event.type !== "pointermove" &&
+                    event.type !== "mousemove" &&
+                    event.type !== "wheel" &&
+                    event.button !== 2);
+            if (isClick) {
+                trackLoraWidgetClick(widget, nodeRef || node, true);
+            }
+            try {
+                return origMouse.apply(this, arguments);
+            } finally {
+                if (isClick && event && (event.type === "pointerup" || event.type === "mouseup" || event.type === "click")) {
+                    activeLoraContext = null;
+                }
+            }
+        };
+    }
 }
 
 let highlightStylesInjected = false;
@@ -214,27 +279,21 @@ function injectHighlightStyles() {
         const style = document.createElement("style");
         style.id = styleId;
         style.textContent = `
-            .litecontextmenu .litemenu-entry.dyn-selected,
-            .litecontextmenu .litemenu-entry.selected,
-            .litecontextmenu .litemenu-entry.highlighted {
+            .litecontextmenu .litemenu-entry.dyn-selected {
                 background-color: #2563eb !important;
                 color: #ffffff !important;
                 font-weight: 600 !important;
                 border-left: 4px solid #60a5fa !important;
                 padding-left: 8px !important;
             }
-            .litecontextmenu .litemenu-entry.dyn-selected *,
-            .litecontextmenu .litemenu-entry.selected *,
-            .litecontextmenu .litemenu-entry.highlighted * {
+            .litecontextmenu .litemenu-entry.dyn-selected * {
                 color: #ffffff !important;
             }
-            .litecontextmenu .litemenu-entry.dyn-selected:hover,
-            .litecontextmenu .litemenu-entry.selected:hover {
+            .litecontextmenu .litemenu-entry.dyn-selected:hover {
                 background-color: #1d4ed8 !important;
                 color: #ffffff !important;
             }
-            .litecontextmenu .litemenu-entry.dyn-selected::before,
-            .litecontextmenu .litemenu-entry.selected::before {
+            .litecontextmenu .litemenu-entry.dyn-selected::before {
                 content: none !important;
                 display: none !important;
             }
@@ -262,16 +321,104 @@ function getElementTextOrValue(el) {
 }
 
 const _EXT_RE = /\.(safetensors|pt|ckpt|bin)$/i;
+const _FOREIGN_HIGHLIGHT_SELECTOR = [
+    ".litemenu-entry[class*='select']",
+    ".litemenu-entry[class*='highlight']",
+    ".litemenu-entry[class*='active']",
+    ".litemenu-entry[class*='focus']",
+    ".litemenu-entry[aria-selected='true']",
+    ".litemenu-entry[data-selected='true']",
+    ".litemenu-entry[style*='background-color']",
+    ".litemenu-entry[style*='background:']",
+].join(", ");
+
+const _FOREIGN_CLASS_RE = /(?:select|highlight|active|focus)/i;
+
+function removeHighlightClasses(el) {
+    if (!el || !el.classList) return;
+    if (typeof el.classList[Symbol.iterator] === "function") {
+        const toRemove = [];
+        for (const cls of el.classList) {
+            if (_FOREIGN_CLASS_RE.test(cls)) {
+                toRemove.push(cls);
+            }
+        }
+        if (toRemove.length) {
+            el.classList.remove(...toRemove);
+        }
+    } else {
+        el.classList.remove(
+            "dyn-selected",
+            "selected",
+            "highlighted",
+            "active",
+            "focused",
+            "litemenu-entry-selected",
+            "comfy-context-menu-selected",
+            "is-selected"
+        );
+    }
+}
 
 function clearEntryHighlight(el) {
     if (!el) return;
-    el.classList.remove("dyn-selected", "selected", "highlighted");
+    removeHighlightClasses(el);
     try {
+        el.removeAttribute?.("aria-selected");
+        el.removeAttribute?.("data-selected");
         el.style.removeProperty("background-color");
+        if (!el.style.backgroundImage) {
+            el.style.removeProperty("background");
+        }
         el.style.removeProperty("color");
         el.style.removeProperty("font-weight");
         el.style.removeProperty("border-left");
         el.style.removeProperty("padding-left");
+    } catch (e) {}
+}
+
+function hasDynBlueStyle(el) {
+    if (!el || !el.classList || !el.classList.contains("dyn-selected")) return false;
+    try {
+        if (typeof el.style?.getPropertyValue !== "function") return true;
+        const bg = (el.style.getPropertyValue("background-color") || "").trim().toLowerCase();
+        const color = (el.style.getPropertyValue("color") || "").trim().toLowerCase();
+        const bgPrio =
+            typeof el.style.getPropertyPriority === "function"
+                ? el.style.getPropertyPriority("background-color")
+                : "important";
+        const colorPrio =
+            typeof el.style.getPropertyPriority === "function"
+                ? el.style.getPropertyPriority("color")
+                : "important";
+        const isBlue = bg === "#2563eb" || bg.replace(/\s+/g, "") === "rgb(37,99,235)";
+        const isWhite = color === "#ffffff" || color === "#fff" || color.replace(/\s+/g, "") === "rgb(255,255,255)";
+        return isBlue && isWhite && bgPrio === "important" && colorPrio === "important";
+    } catch (e) {
+        return true;
+    }
+}
+
+function isUserFilteringOrNavigating(menu, root) {
+    if (menu && menu._dynUserInteracted) return true;
+    try {
+        const filterInput = root?.querySelector?.("input");
+        if (filterInput && typeof filterInput.value === "string" && filterInput.value.length > 0) {
+            return true;
+        }
+    } catch (e) {}
+    return false;
+}
+
+function clearForeignHighlights(root, targetEntry) {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    try {
+        const flagged = root.querySelectorAll(_FOREIGN_HIGHLIGHT_SELECTOR);
+        for (const el of flagged) {
+            if (el !== targetEntry) {
+                clearEntryHighlight(el);
+            }
+        }
     } catch (e) {}
 }
 
@@ -316,11 +463,17 @@ function isEntryVisibleInScroll(entry, container) {
 }
 
 function focusSelectedOption(menu, targetValue, isRetry = false) {
-    if (!menu || !menu.root || !targetValue) return;
+    if (!menu || !menu.root) return;
     const root = menu.root;
     if (isRetry && root.isConnected === false) return;
-    const targetStr = String(targetValue).trim();
-    if (!targetStr || targetStr.toLowerCase() === "none") return;
+    if (isRetry && isUserFilteringOrNavigating(menu, root)) return;
+
+    const targetStr = targetValue != null ? String(targetValue).trim() : "";
+    if (!targetStr || targetStr.toLowerCase() === "none") {
+        // Still strip ComfyUI's stale Slot-1 grey highlight inside a "None" LoRA slot dropdown
+        clearForeignHighlights(root, null);
+        return;
+    }
 
     try {
         injectHighlightStyles();
@@ -386,22 +539,15 @@ function focusSelectedOption(menu, targetValue, isRetry = false) {
         }
 
         if (targetEntry) {
-            const alreadyHighlighted = targetEntry.classList.contains("dyn-selected");
+            // Always clear any foreign grey/selected highlight on other rows (e.g. ComfyUI's contextMenuFilter marking Slot 1)
+            clearForeignHighlights(root, targetEntry);
+
+            const alreadyHighlighted = hasDynBlueStyle(targetEntry);
             const scrollParent = findScrollParent(targetEntry, root);
 
-            // Fast path on retries: if already highlighted and still visible inside scroll viewport, skip DOM writes & reflow
+            // Fast path on retries: if blue style is intact and entry is still visible in scroll viewport, skip DOM writes & reflow
             if (isRetry && menu._dynScrolledAfterLayout && alreadyHighlighted && isEntryVisibleInScroll(targetEntry, scrollParent)) {
                 return;
-            }
-
-            if (!alreadyHighlighted) {
-                // Clear highlight only on previously highlighted entries (O(1) instead of scanning all siblings)
-                const prevHighlighted = root.querySelectorAll(".dyn-selected, .selected, .highlighted");
-                for (const el of prevHighlighted) {
-                    if (el !== targetEntry) {
-                        clearEntryHighlight(el);
-                    }
-                }
             }
 
             // Scroll target into view
@@ -420,9 +566,15 @@ function focusSelectedOption(menu, targetValue, isRetry = false) {
             }
 
             if (!alreadyHighlighted) {
-                // Apply highlight classes and inline styles for maximum compatibility
-                targetEntry.classList.add("dyn-selected", "selected", "highlighted");
+                // Remove native highlight classes so ComfyUI's grey highlight and checkmark don't clash
+                removeHighlightClasses(targetEntry);
+                targetEntry.classList.add("dyn-selected");
                 try {
+                    targetEntry.removeAttribute?.("aria-selected");
+                    targetEntry.removeAttribute?.("data-selected");
+                    if (!targetEntry.style.backgroundImage) {
+                        targetEntry.style.removeProperty("background");
+                    }
                     targetEntry.style.setProperty("background-color", "#2563eb", "important");
                     targetEntry.style.setProperty("color", "#ffffff", "important");
                     targetEntry.style.setProperty("font-weight", "600", "important");
@@ -451,8 +603,13 @@ function focusSelectedOption(menu, targetValue, isRetry = false) {
     }
 }
 
+let _dynActiveContextMenuWrapper = null;
+
 function installContextMenuFocusHook() {
-    if (typeof LiteGraph === "undefined" || !LiteGraph.ContextMenu || LiteGraph.ContextMenu._dynFocusHooked) {
+    if (typeof LiteGraph === "undefined" || !LiteGraph.ContextMenu) {
+        return;
+    }
+    if (LiteGraph.ContextMenu === _dynActiveContextMenuWrapper) {
         return;
     }
 
@@ -465,22 +622,58 @@ function installContextMenuFocusHook() {
             instance = new OrigContextMenu(values, options, windowRef);
         }
 
+        // If another extension (e.g. ComfyUI contextMenuFilter) wrapped ContextMenu after our
+        // top-level load and setup()/nodeCreated() re-wrapped outside it, only run the outermost wrapper.
+        if (DynContextMenu !== _dynActiveContextMenuWrapper) {
+            return instance;
+        }
+
         try {
+            const isRightClick = options?.event?.button === 2;
             let targetValue = null;
-            if (activeLoraContext && (Date.now() - activeLoraContext.time < 3000)) {
-                targetValue = activeLoraContext.value;
+            const canvas = app.canvas || (typeof LGraphCanvas !== "undefined" && LGraphCanvas.active_canvas);
+            const evPos = options?.event ? getEventGraphPos(options.event, canvas) : null;
+
+            if (!isRightClick && activeLoraContext && (Date.now() - activeLoraContext.time < 1500)) {
+                const ctx = activeLoraContext;
+                activeLoraContext = null;
+                let resolvedWidget = ctx.widget;
+                // When context did not come from an exact widget.onClick/mouse hook, cross-check click coordinates
+                if (!ctx.exact && evPos && ctx.node && ctx.node.pos && ctx.node.size) {
+                    if (!isPointInsideNode(ctx.node, evPos[0], evPos[1])) {
+                        resolvedWidget = null;
+                    } else {
+                        const clickWidget = findWidgetAtPos(ctx.node, [0, evPos[1] - ctx.node.pos[1]]);
+                        if (clickWidget) {
+                            resolvedWidget = isLoraSlotWidget(clickWidget) ? clickWidget : null;
+                        }
+                    }
+                }
+                if (isLoraSlotWidget(resolvedWidget)) {
+                    targetValue = resolvedWidget.value;
+                }
+            } else {
                 activeLoraContext = null;
             }
 
-            if (!targetValue && options && options.event) {
-                const canvas = app.canvas || (typeof LGraphCanvas !== "undefined" && LGraphCanvas.active_canvas);
-                const firstSelected = canvas?.selected_nodes
-                    ? (Array.isArray(canvas.selected_nodes) ? canvas.selected_nodes[0] : Object.values(canvas.selected_nodes)[0])
-                    : null;
-                const currNode = canvas?.current_node || canvas?.node_over || firstSelected;
-                if (currNode && (NODES[currNode.comfyClass] || NODES[currNode.type]) && currNode.pos) {
-                    const gm = canvas.graph_mouse;
-                    if (gm) {
+            if (targetValue === null && !isRightClick && options && options.event) {
+                const gm = evPos || canvas?.graph_mouse;
+                if (gm) {
+                    let currNode = null;
+                    const candidates = [canvas?.current_node, canvas?.node_over];
+                    if (canvas?.selected_nodes) {
+                        const sel = Array.isArray(canvas.selected_nodes)
+                            ? canvas.selected_nodes
+                            : Object.values(canvas.selected_nodes);
+                        candidates.push(...sel);
+                    }
+                    for (const cand of candidates) {
+                        if (cand && (NODES[cand.comfyClass] || NODES[cand.type]) && isPointInsideNode(cand, gm[0], gm[1])) {
+                            currNode = cand;
+                            break;
+                        }
+                    }
+                    if (currNode) {
                         const localY = gm[1] - currNode.pos[1];
                         const w = findWidgetAtPos(currNode, [0, localY]);
                         if (isLoraSlotWidget(w)) {
@@ -490,7 +683,19 @@ function installContextMenuFocusHook() {
                 }
             }
 
-            if (targetValue && targetValue !== "None") {
+            if (targetValue !== null && !instance?._dynFocusApplied) {
+                if (instance) instance._dynFocusApplied = true;
+                if (instance?.root && typeof instance.root.addEventListener === "function") {
+                    instance.root.addEventListener(
+                        "keydown",
+                        (e) => {
+                            if (e && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Tab")) {
+                                instance._dynUserInteracted = true;
+                            }
+                        },
+                        true
+                    );
+                }
                 focusSelectedOption(instance, targetValue, false);
                 requestAnimationFrame(() => {
                     try {
@@ -524,6 +729,7 @@ function installContextMenuFocusHook() {
     DynContextMenu.prototype = OrigContextMenu.prototype;
     Object.setPrototypeOf(DynContextMenu, OrigContextMenu);
     DynContextMenu._dynFocusHooked = true;
+    _dynActiveContextMenuWrapper = DynContextMenu;
     LiteGraph.ContextMenu = DynContextMenu;
 }
 
