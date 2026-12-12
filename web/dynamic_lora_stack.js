@@ -2,18 +2,22 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
 const MAX_LORAS = 50;
+const MAX_PRESET_CHARS = 100000;
+const MAX_CHAINED_LORAS = 500;
 const MIN_WIDTH = 340;
-const NODES = {
-    DynamicLoraLoaderStack: "single",
-    DynamicLoraLoaderStackSplit: "split",
-};
+const NODES = Object.freeze(
+    Object.assign(Object.create(null), {
+        DynamicLoraLoaderStack: "single",
+        DynamicLoraLoaderStackSplit: "split",
+    })
+);
 
 function pad(i) {
     return String(i).padStart(2, "0");
 }
 
 function setWidgetVisible(widget, visible) {
-    if (!widget) return;
+    if (!widget || widget.type === "converted-widget") return false;
     if (!widget._dynOrig) {
         widget._dynOrig = {
             type: widget.type,
@@ -21,7 +25,12 @@ function setWidgetVisible(widget, visible) {
             serializeValue: widget.serializeValue,
         };
     }
-    widget.hidden = !visible;
+    const wasHidden = Boolean(widget.hidden);
+    const nextHidden = !visible;
+    widget.hidden = nextHidden;
+    if (widget.options) {
+        widget.options.hidden = nextHidden;
+    }
     if (visible) {
         widget.type = widget._dynOrig.type;
         widget.computeSize = widget._dynOrig.computeSize;
@@ -33,10 +42,11 @@ function setWidgetVisible(widget, visible) {
         widget.computeSize = () => [0, -4];
         const origSerialize = widget._dynOrig.serializeValue;
         widget.serializeValue = function () {
-            if (origSerialize) return origSerialize.apply(this, arguments);
-            return this.value;
+            if (origSerialize) return origSerialize.apply(this || widget, arguments);
+            return widget.value;
         };
     }
+    return wasHidden !== nextHidden;
 }
 
 let activeLoraContext = null;
@@ -444,25 +454,53 @@ function roundStrength(val) {
     return rounded === 0 ? 0 : rounded;
 }
 
-function hookStrengthWidget(widget) {
+function notifyNodeWidgetChanged(node, widget, oldVal) {
+    if (!node || !widget || widget._dynNotifyingChange) return;
+    if (typeof node.onWidgetChanged === "function") {
+        widget._dynNotifyingChange = true;
+        try {
+            node.onWidgetChanged(widget.name, widget.value, oldVal, widget);
+        } catch (e) {
+        } finally {
+            widget._dynNotifyingChange = false;
+        }
+    }
+}
+
+function hookStrengthWidget(widget, node) {
     if (!widget) return;
+    widget._dynNodeRef = node || widget._dynNodeRef;
     if (widget.options) {
         widget.options.round = 0.01;
         widget.options.precision = 2;
     }
     const initRounded = roundStrength(widget.value);
-    if (typeof initRounded === "number" && Number.isFinite(initRounded)) {
+    if (typeof initRounded === "number" && Number.isFinite(initRounded) && widget.value !== initRounded) {
+        const prev = widget.value;
         widget.value = initRounded;
+        notifyNodeWidgetChanged(widget._dynNodeRef, widget, prev);
     }
     if (widget._dynStrengthHooked) return;
     widget._dynStrengthHooked = true;
 
     const origCallback = widget.callback;
     widget.callback = function (value, ...rest) {
-        const rounded = roundStrength(value !== undefined ? value : widget.value);
+        const rawInput = value !== undefined ? value : widget.value;
+        const rounded = roundStrength(rawInput);
         if (typeof rounded === "number" && Number.isFinite(rounded)) {
             widget.value = rounded;
             value = rounded;
+            if (rawInput !== rounded) {
+                Promise.resolve().then(() => {
+                    const currentRounded = roundStrength(widget.value);
+                    if (typeof currentRounded === "number" && Number.isFinite(currentRounded)) {
+                        if (widget.value !== currentRounded) {
+                            widget.value = currentRounded;
+                        }
+                        notifyNodeWidgetChanged(widget._dynNodeRef, widget, rawInput);
+                    }
+                });
+            }
         }
         if (origCallback) {
             return origCallback.call(this || widget, value, ...rest);
@@ -474,58 +512,217 @@ function hookStrengthWidget(widget) {
         const raw = origSerialize ? origSerialize.apply(this || widget, arguments) : widget.value;
         const rounded = roundStrength(raw);
         if (typeof rounded === "number" && Number.isFinite(rounded)) {
-            widget.value = rounded;
+            if (widget.value !== rounded) {
+                const prev = widget.value;
+                widget.value = rounded;
+                notifyNodeWidgetChanged(widget._dynNodeRef, widget, prev);
+            }
             return rounded;
         }
         return raw;
     };
 }
 
+function normalizeCount(val) {
+    const num = typeof val === "number" ? val : parseFloat(val);
+    if (!Number.isFinite(num)) return 5;
+    return Math.max(1, Math.min(MAX_LORAS, Math.round(num)));
+}
+
+function getVisibleSlotCount(node) {
+    const countWidget = node?.widgets?.find((w) => w && w.name === "lora_count");
+    return normalizeCount(countWidget?.value);
+}
+
+function syncToggleAllState(node) {
+    if (!node || !node.widgets) return;
+    const toggleWidget = node.widgets.find((w) => w && w.name === "toggle_all");
+    if (!toggleWidget) return;
+    const count = getVisibleSlotCount(node);
+    let anyEnabled = false;
+    for (let i = 1; i <= count; i++) {
+        const n = pad(i);
+        const enabledWidget = node.widgets.find((w) => w && w.name === `enabled_${n}`);
+        if (enabledWidget && Boolean(enabledWidget.value)) {
+            anyEnabled = true;
+            break;
+        }
+    }
+    if (Boolean(toggleWidget.value) === anyEnabled) return;
+    node._dynSyncingToggleAll = true;
+    try {
+        const oldVal = toggleWidget.value;
+        toggleWidget.value = anyEnabled;
+        if (typeof toggleWidget.callback === "function") {
+            toggleWidget.callback.call(toggleWidget, anyEnabled);
+        }
+        notifyNodeWidgetChanged(node, toggleWidget, oldVal);
+    } finally {
+        node._dynSyncingToggleAll = false;
+    }
+}
+
+function setAllVisibleSlotsEnabled(node, targetState) {
+    if (!node || !node.widgets) return;
+    const count = getVisibleSlotCount(node);
+    const nextVal = Boolean(targetState);
+    node._dynBatchToggling = true;
+    try {
+        for (let i = 1; i <= count; i++) {
+            const n = pad(i);
+            const enabledWidget = node.widgets.find((w) => w && w.name === `enabled_${n}`);
+            if (enabledWidget && Boolean(enabledWidget.value) !== nextVal) {
+                const oldVal = enabledWidget.value;
+                enabledWidget.value = nextVal;
+                if (typeof enabledWidget.callback === "function") {
+                    enabledWidget.callback.call(enabledWidget, nextVal);
+                }
+                notifyNodeWidgetChanged(node, enabledWidget, oldVal);
+            }
+        }
+    } finally {
+        node._dynBatchToggling = false;
+    }
+    syncToggleAllState(node);
+    node.setDirtyCanvas?.(true, true);
+    app.canvas?.setDirty(true, true);
+}
+
+function hookEnabledWidget(widget, node) {
+    if (!widget || widget._dynEnabledHooked) return;
+    widget._dynEnabledHooked = true;
+    const origCallback = widget.callback;
+    widget.callback = function (value, ...rest) {
+        let r;
+        if (origCallback) {
+            r = origCallback.call(this || widget, value, ...rest);
+        }
+        if (!node._dynBatchToggling) {
+            syncToggleAllState(node);
+            node.setDirtyCanvas?.(true, true);
+            app.canvas?.setDirty(true, true);
+        }
+        return r;
+    };
+}
+
+function hookToggleAllWidget(toggleWidget, node) {
+    if (!toggleWidget) return;
+    toggleWidget.label = "toggle_all";
+    if (toggleWidget._dynToggleAllHooked) return;
+    toggleWidget._dynToggleAllHooked = true;
+
+    const origCallback = toggleWidget.callback;
+    toggleWidget.callback = function (val, ...rest) {
+        let r;
+        if (origCallback) {
+            r = origCallback.call(this || toggleWidget, val, ...rest);
+        }
+        if (!node._dynSyncingToggleAll) {
+            setAllVisibleSlotsEnabled(node, Boolean(val));
+        }
+        return r;
+    };
+
+    const origSerialize = toggleWidget.serializeValue;
+    toggleWidget.serializeValue = function () {
+        syncToggleAllState(node);
+        return origSerialize ? origSerialize.apply(this || toggleWidget, arguments) : Boolean(toggleWidget.value);
+    };
+}
+
+function ensureToggleAllWidget(node) {
+    if (!node || !node.widgets) return null;
+    let toggleWidget = node.widgets.find((w) => w && w.name === "toggle_all");
+    if (!toggleWidget && typeof node.addWidget === "function") {
+        toggleWidget = node.addWidget(
+            "toggle",
+            "toggle_all",
+            true,
+            null,
+            { on: "on", off: "off", serialize: false }
+        );
+        if (toggleWidget) {
+            toggleWidget._dynFallbackToggle = true;
+            toggleWidget.serialize = false;
+            if (toggleWidget.options) {
+                toggleWidget.options.serialize = false;
+            }
+        }
+    }
+    if (!toggleWidget) return null;
+
+    hookToggleAllWidget(toggleWidget, node);
+
+    const currentIdx = node.widgets.indexOf(toggleWidget);
+    const countIdx = node.widgets.findIndex((w) => w && w.name === "lora_count");
+    const shouldMove = countIdx !== -1 ? currentIdx !== countIdx - 1 : currentIdx !== 0;
+    if (currentIdx !== -1 && shouldMove) {
+        node.widgets.splice(currentIdx, 1);
+        const beforeIdx = node.widgets.findIndex((w) => w && w.name === "lora_count");
+        if (beforeIdx !== -1) {
+            node.widgets.splice(beforeIdx, 0, toggleWidget);
+        } else {
+            const firstSlotIdx = node.widgets.findIndex((w) => w && w.name === "enabled_01");
+            node.widgets.splice(firstSlotIdx !== -1 ? firstSlotIdx : 0, 0, toggleWidget);
+        }
+    }
+    return toggleWidget;
+}
+
 function syncSlots(node, mode) {
     if (!node.widgets) return;
-    const countWidget = node.widgets.find((w) => w.name === "lora_count");
-    let count = parseInt(countWidget?.value, 10);
-    if (Number.isNaN(count)) count = 5;
-    count = Math.max(1, Math.min(MAX_LORAS, count));
+    ensureToggleAllWidget(node);
+    const count = getVisibleSlotCount(node);
+    let visibilityChanged = false;
 
     for (let i = 1; i <= MAX_LORAS; i++) {
         const visible = i <= count;
         const n = pad(i);
         const enabled = node.widgets.find((w) => w.name === `enabled_${n}`);
         const lora = node.widgets.find((w) => w.name === `lora_${n}`);
-        if (enabled) enabled.label = `enabled_${n}`;
+        if (enabled) {
+            enabled.label = `enabled_${n}`;
+            hookEnabledWidget(enabled, node);
+        }
         if (lora) {
             lora.label = `lora_${n}`;
             hookLoraWidget(lora, node);
         }
-        setWidgetVisible(enabled, visible);
-        setWidgetVisible(lora, visible);
+        if (setWidgetVisible(enabled, visible)) visibilityChanged = true;
+        if (setWidgetVisible(lora, visible)) visibilityChanged = true;
 
         if (mode === "single") {
             const strength = node.widgets.find((w) => w.name === `strength_${n}`);
             if (strength) {
                 strength.label = `strength_${n}`;
-                hookStrengthWidget(strength);
+                hookStrengthWidget(strength, node);
             }
-            setWidgetVisible(strength, visible);
+            if (setWidgetVisible(strength, visible)) visibilityChanged = true;
         } else {
             const strengthModel = node.widgets.find((w) => w.name === `strength_model_${n}`);
             const strengthClip = node.widgets.find((w) => w.name === `strength_clip_${n}`);
             if (strengthModel) {
                 strengthModel.label = `strength_model_${n}`;
-                hookStrengthWidget(strengthModel);
+                hookStrengthWidget(strengthModel, node);
             }
             if (strengthClip) {
                 strengthClip.label = `strength_clip_${n}`;
-                hookStrengthWidget(strengthClip);
+                hookStrengthWidget(strengthClip, node);
             }
-            setWidgetVisible(strengthModel, visible);
-            setWidgetVisible(strengthClip, visible);
+            if (setWidgetVisible(strengthModel, visible)) visibilityChanged = true;
+            if (setWidgetVisible(strengthClip, visible)) visibilityChanged = true;
         }
     }
 
+    syncToggleAllState(node);
     const size = node.computeSize();
     node.setSize([Math.max(node.size?.[0] || 0, MIN_WIDTH, size[0]), size[1]]);
+    node.onResize?.(node.size);
+    if (visibilityChanged) {
+        node.setDirtyCanvas?.(true, true);
+        node.graph?.setDirtyCanvas?.(true, true);
+    }
     app.canvas?.setDirty(true, true);
 }
 
@@ -541,8 +738,8 @@ function validateStrengthPrecision(valStr) {
 }
 
 function parsePresetText(presetStr, mode) {
-    if (!presetStr || typeof presetStr !== "string") return null;
-    const raw = presetStr.trim();
+    if (!presetStr || typeof presetStr !== "string" || presetStr.length > MAX_PRESET_CHARS) return null;
+    const raw = presetStr.replace(/\ufeff/g, "").trim();
     if (!raw || raw.toLowerCase() === "(no loras applied)") return null;
 
     const lines = raw.split(/\r\n|\r|\n/).map((l) => l.trim()).filter(Boolean);
@@ -552,7 +749,7 @@ function parsePresetText(presetStr, mode) {
     if (!headerMatch) return null;
 
     const declaredCount = parseInt(headerMatch[1], 10);
-    if (Number.isNaN(declaredCount) || declaredCount < 1) return null;
+    if (Number.isNaN(declaredCount) || declaredCount < 1 || declaredCount > MAX_CHAINED_LORAS) return null;
 
     const loraLines = lines.slice(1);
     if (!loraLines.length || loraLines.length !== declaredCount) return null;
@@ -564,6 +761,7 @@ function parsePresetText(presetStr, mode) {
         const name = parts[0];
         if (
             !name ||
+            name.length > 1024 ||
             name.includes("..") ||
             name.startsWith("/") ||
             name.startsWith("\\") ||
@@ -571,7 +769,7 @@ function parsePresetText(presetStr, mode) {
             name.startsWith("~") ||
             name.includes(":") ||
             /[;&|`$<>"*?]/.test(name) ||
-            /[\x00-\x1f\x7f]/.test(name)
+            /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(name)
         ) {
             return null;
         }
@@ -580,14 +778,14 @@ function parsePresetText(presetStr, mode) {
         let strengthClip = 1.0;
 
         if (parts.length === 2) {
-            const m = parts[1].match(/^strength=([+-]?\d+(?:\.\d+)?)$/);
+            const m = parts[1].match(/^strength\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))$/);
             if (!m || !validateStrengthPrecision(m[1])) return null;
             strength = roundStrength(m[1]);
             strengthModel = strength;
             strengthClip = strength;
         } else if (parts.length === 3) {
-            const m1 = parts[1].match(/^(model|clip)=([+-]?\d+(?:\.\d+)?)$/);
-            const m2 = parts[2].match(/^(model|clip)=([+-]?\d+(?:\.\d+)?)$/);
+            const m1 = parts[1].match(/^(model|clip)\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))$/);
+            const m2 = parts[2].match(/^(model|clip)\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))$/);
             if (!m1 || !m2 || m1[1] === m2[1]) return null;
             if (!validateStrengthPrecision(m1[2]) || !validateStrengthPrecision(m2[2])) return null;
             const val1 = roundStrength(m1[2]);
@@ -611,58 +809,147 @@ function parsePresetText(presetStr, mode) {
     return slots;
 }
 
-function applySlotsToNode(node, mode, slots) {
-    if (!node || !node.widgets || !slots) return;
-
-    const targetCount = Math.max(1, Math.min(MAX_LORAS, slots.length));
-    const countWidget = node.widgets.find((w) => w.name === "lora_count");
-    if (countWidget) {
-        countWidget.value = targetCount;
+function resolveCanonicalLoraName(optionsValues, targetName) {
+    if (!targetName || targetName === "None") return null;
+    if (!Array.isArray(optionsValues) || optionsValues.length === 0) return targetName;
+    const targetSlash = String(targetName).replace(/\\/g, "/");
+    for (const v of optionsValues) {
+        if (!v || v === "None") continue;
+        if (v === targetName || String(v).replace(/\\/g, "/") === targetSlash) {
+            return v;
+        }
     }
-
-    for (let i = 0; i < slots.length && i < MAX_LORAS; i++) {
-        const slot = slots[i];
-        const n = pad(slot.index || i + 1);
-        const enabledWidget = node.widgets.find((w) => w.name === `enabled_${n}`);
-        const loraWidget = node.widgets.find((w) => w.name === `lora_${n}`);
-
-        if (enabledWidget) {
-            enabledWidget.value = slot.enabled !== undefined ? slot.enabled : true;
+    const targetLower = targetSlash.toLowerCase();
+    for (const v of optionsValues) {
+        if (!v || v === "None") continue;
+        if (String(v).replace(/\\/g, "/").toLowerCase() === targetLower) {
+            return v;
         }
+    }
+    return null;
+}
 
-        if (loraWidget) {
-            if (loraWidget.options?.values) {
-                const targetNorm = slot.lora.replace(/\\/g, "/").toLowerCase();
-                const found = loraWidget.options.values.find((v) => {
-                    if (v === slot.lora) return true;
-                    const vNorm = v.replace(/\\/g, "/").toLowerCase();
-                    return vNorm === targetNorm || vNorm.endsWith("/" + targetNorm);
-                });
-                if (found) {
-                    loraWidget.value = found;
-                } else {
-                    loraWidget.value = "None";
-                }
-            } else {
-                loraWidget.value = slot.lora;
-            }
-        }
+function filterApplicablePresetSlots(node, mode, slots) {
+    if (!Array.isArray(slots)) return [];
+    const firstLoraWidget = node?.widgets?.find((w) => w && w.name === "lora_01");
+    const optionsValues = firstLoraWidget?.options?.values;
+    const applicable = [];
+    for (const slot of slots) {
+        if (!slot || !slot.lora || slot.lora === "None") continue;
+        const canonical = resolveCanonicalLoraName(optionsValues, slot.lora);
+        if (!canonical || canonical === "None") continue;
 
         if (mode === "single") {
-            const strengthWidget = node.widgets.find((w) => w.name === `strength_${n}`);
-            if (strengthWidget) {
-                strengthWidget.value = roundStrength(slot.strength !== undefined ? slot.strength : 1.0);
-            }
+            const s = roundStrength(slot.strength !== undefined ? slot.strength : 1.0);
+            if (!Number.isFinite(s) || s === 0) continue;
+            applicable.push({
+                index: applicable.length + 1,
+                enabled: slot.enabled !== undefined ? Boolean(slot.enabled) : true,
+                lora: canonical,
+                strength: s,
+                strength_model: s,
+                strength_clip: s,
+            });
         } else {
-            const strengthModelWidget = node.widgets.find((w) => w.name === `strength_model_${n}`);
-            const strengthClipWidget = node.widgets.find((w) => w.name === `strength_clip_${n}`);
-            if (strengthModelWidget) {
-                strengthModelWidget.value = roundStrength(slot.strength_model !== undefined ? slot.strength_model : 1.0);
+            const sm = roundStrength(slot.strength_model !== undefined ? slot.strength_model : 1.0);
+            const sc = roundStrength(slot.strength_clip !== undefined ? slot.strength_clip : 1.0);
+            if ((!Number.isFinite(sm) || sm === 0) && (!Number.isFinite(sc) || sc === 0)) continue;
+            applicable.push({
+                index: applicable.length + 1,
+                enabled: slot.enabled !== undefined ? Boolean(slot.enabled) : true,
+                lora: canonical,
+                strength: sm,
+                strength_model: sm,
+                strength_clip: sc,
+            });
+        }
+        if (applicable.length >= MAX_LORAS) break;
+    }
+    return applicable;
+}
+
+function setWidgetValueAndNotify(node, widget, nextVal) {
+    if (!widget || widget.value === nextVal) return;
+    const oldVal = widget.value;
+    widget.value = nextVal;
+    if (typeof widget.callback === "function") {
+        widget.callback.call(widget, nextVal);
+    }
+    notifyNodeWidgetChanged(node, widget, oldVal);
+}
+
+function applySlotsToNode(node, mode, slots, fromBackend = false) {
+    if (!node || !node.widgets || !Array.isArray(slots)) return;
+    if (slots.length < 1) {
+        setAllVisibleSlotsEnabled(node, false);
+        return;
+    }
+
+    const targetCount = Math.max(1, Math.min(MAX_LORAS, slots.length));
+
+    node._dynBatchToggling = true;
+    try {
+        for (let i = 0; i < slots.length && i < MAX_LORAS; i++) {
+            const slot = slots[i];
+            const n = pad(slot.index || i + 1);
+            const enabledWidget = node.widgets.find((w) => w.name === `enabled_${n}`);
+            const loraWidget = node.widgets.find((w) => w.name === `lora_${n}`);
+
+            if (enabledWidget) {
+                const nextEnabled = slot.enabled !== undefined ? Boolean(slot.enabled) : true;
+                if (Boolean(enabledWidget.value) !== nextEnabled) {
+                    const oldVal = enabledWidget.value;
+                    enabledWidget.value = nextEnabled;
+                    if (typeof enabledWidget.callback === "function") {
+                        enabledWidget.callback.call(enabledWidget, nextEnabled);
+                    }
+                    notifyNodeWidgetChanged(node, enabledWidget, oldVal);
+                }
             }
-            if (strengthClipWidget) {
-                strengthClipWidget.value = roundStrength(slot.strength_clip !== undefined ? slot.strength_clip : 1.0);
+
+            if (loraWidget) {
+                let resolved = resolveCanonicalLoraName(loraWidget.options?.values, slot.lora);
+                if (!resolved && fromBackend && slot.lora && slot.lora !== "None") {
+                    // Backend already verified this hot-added LoRA exists in models/loras; keep dropdown in sync
+                    if (Array.isArray(loraWidget.options?.values) && !loraWidget.options.values.includes(slot.lora)) {
+                        loraWidget.options.values.push(slot.lora);
+                    }
+                    resolved = slot.lora;
+                }
+                setWidgetValueAndNotify(node, loraWidget, resolved || "None");
+            }
+
+            if (mode === "single") {
+                const strengthWidget = node.widgets.find((w) => w.name === `strength_${n}`);
+                if (strengthWidget) {
+                    const nextStrength = roundStrength(slot.strength !== undefined ? slot.strength : 1.0);
+                    setWidgetValueAndNotify(node, strengthWidget, nextStrength);
+                }
+            } else {
+                const strengthModelWidget = node.widgets.find((w) => w.name === `strength_model_${n}`);
+                const strengthClipWidget = node.widgets.find((w) => w.name === `strength_clip_${n}`);
+                if (strengthModelWidget) {
+                    const nextSm = roundStrength(slot.strength_model !== undefined ? slot.strength_model : 1.0);
+                    setWidgetValueAndNotify(node, strengthModelWidget, nextSm);
+                }
+                if (strengthClipWidget) {
+                    const nextSc = roundStrength(slot.strength_clip !== undefined ? slot.strength_clip : 1.0);
+                    setWidgetValueAndNotify(node, strengthClipWidget, nextSc);
+                }
             }
         }
+    } finally {
+        node._dynBatchToggling = false;
+    }
+
+    const countWidget = node.widgets.find((w) => w.name === "lora_count");
+    if (countWidget && countWidget.value !== targetCount) {
+        const oldCount = countWidget.value;
+        countWidget.value = targetCount;
+        if (typeof countWidget.callback === "function") {
+            countWidget.callback.call(countWidget, targetCount);
+        }
+        notifyNodeWidgetChanged(node, countWidget, oldCount);
     }
 
     syncSlots(node, mode);
@@ -671,61 +958,193 @@ function applySlotsToNode(node, mode, slots) {
 }
 
 function trySyncFromConnectedPreset(node, mode) {
-    if (!node || !node.inputs) return;
-    const input = node.inputs.find((i) => i.name === "config_loras" || i.name === "load_loras");
-    if (!input || input.link == null) return;
-    const link = app.graph?.links?.[input.link];
-    if (!link) return;
-    const originNode = app.graph?.getNodeById(link.origin_id);
-    if (!originNode) return;
+    if (!node || !node.inputs || node._dynSyncingPreset) return;
+    node._dynSyncingPreset = true;
+    try {
+        const input = node.inputs.find((i) => i.name === "config_loras" || i.name === "load_loras");
+        if (!input || input.link == null) return;
+        const graph = node.graph || app.graph;
+        const link = graph?.links?.[input.link];
+        if (!link) return;
+        const originNode = graph?.getNodeById?.(link.origin_id) || graph?._nodes?.find((n) => String(n.id) === String(link.origin_id));
+        if (!originNode || originNode === node) return;
+        // Upstream stack nodes produce loaded_loras at backend runtime, not from a preset text widget
+        if (NODES[originNode.comfyClass || originNode.type]) return;
 
-    let text = null;
-    if (originNode.widgets) {
-        for (const w of originNode.widgets) {
-            if (typeof w.value === "string" && (w.value.includes("loaded:") || w.value.includes("loras applied"))) {
-                text = w.value;
-                break;
+        let text = null;
+        if (originNode.widgets) {
+            for (const w of originNode.widgets) {
+                if (typeof w.value === "string" && (w.value.includes("loaded:") || w.value.includes("loras applied"))) {
+                    text = w.value;
+                    break;
+                }
+            }
+            if (text === null && originNode.widgets[0] && typeof originNode.widgets[0].value === "string") {
+                text = originNode.widgets[0].value;
             }
         }
-        if (text === null && originNode.widgets[0] && typeof originNode.widgets[0].value === "string") {
-            text = originNode.widgets[0].value;
-        }
-    }
 
-    // If disconnected or input is empty, do nothing to existing loras
-    if (!text || !text.trim()) return;
-
-    if (text !== node._lastAppliedPresetText) {
-        node._lastAppliedPresetText = text;
-        const slots = parsePresetText(text, mode);
-        // Minimum config_loras is 1 LoRA
-        if (slots && slots.length >= 1) {
-            applySlotsToNode(node, mode, slots);
+        if (originNode.widgets) {
+            if (!originNode._dynStackTargets) {
+                originNode._dynStackTargets = new Map();
+                const notifyTargets = () => {
+                    for (const [targetNode, targetMode] of originNode._dynStackTargets.entries()) {
+                        trySyncFromConnectedPreset(targetNode, targetMode);
+                    }
+                };
+                for (const w of originNode.widgets) {
+                    const origCb = w.callback;
+                    w.callback = function () {
+                        const res = origCb?.apply(this, arguments);
+                        notifyTargets();
+                        return res;
+                    };
+                    if (w.inputEl && typeof w.inputEl.addEventListener === "function" && !w.inputEl._dynInputHooked) {
+                        w.inputEl._dynInputHooked = true;
+                        w.inputEl.addEventListener("input", () => {
+                            notifyTargets();
+                        });
+                    }
+                }
+                const origOriginWidgetChanged = originNode.onWidgetChanged;
+                originNode.onWidgetChanged = function () {
+                    const res = origOriginWidgetChanged?.apply(this, arguments);
+                    notifyTargets();
+                    return res;
+                };
+            }
+            originNode._dynStackTargets.set(node, mode);
         }
-    }
 
-    if (originNode.widgets && !originNode._dynStackHooked) {
-        originNode._dynStackHooked = true;
-        for (const w of originNode.widgets) {
-            const origCb = w.callback;
-            w.callback = function () {
-                const res = origCb?.apply(this, arguments);
-                trySyncFromConnectedPreset(node, mode);
-                return res;
-            };
+        // If input is empty, blank, or whitespace, treat as not connected (keep existing manual slots & toggle_all)
+        const cleanedText = typeof text === "string" ? text.replace(/\ufeff/g, "").trim() : "";
+        if (!cleanedText) {
+            node._lastAppliedPresetText = null;
+            return;
         }
+
+        if (text !== node._lastAppliedPresetText) {
+            node._lastAppliedPresetText = text;
+            const slots = parsePresetText(text, mode);
+            // Minimum config_loras is 1 LoRA
+            if (slots && slots.length >= 1) {
+                const applicable = filterApplicablePresetSlots(node, mode, slots);
+                applySlotsToNode(node, mode, applicable);
+            }
+        }
+    } finally {
+        node._dynSyncingPreset = false;
     }
 }
 
 function hookCount(node, mode) {
     const countWidget = node.widgets?.find((w) => w.name === "lora_count");
-    if (!countWidget || countWidget._dynHooked) return;
+    if (!countWidget) return;
+    if (countWidget.options) {
+        countWidget.options.round = 1;
+        countWidget.options.precision = 0;
+        countWidget.options.min = 1;
+        countWidget.options.max = MAX_LORAS;
+    }
+    const initCleanCount = normalizeCount(countWidget.value);
+    if (countWidget.value !== initCleanCount) {
+        const prevCount = countWidget.value;
+        countWidget.value = initCleanCount;
+        notifyNodeWidgetChanged(node, countWidget, prevCount);
+    }
+    if (countWidget._dynHooked) return;
     countWidget._dynHooked = true;
+
     const orig = countWidget.callback;
-    countWidget.callback = function () {
-        const r = orig?.apply(this, arguments);
+    countWidget.callback = function (val, ...rest) {
+        const rawInput = val !== undefined ? val : countWidget.value;
+        const cleanCount = normalizeCount(rawInput);
+        countWidget.value = cleanCount;
+        if (rawInput !== cleanCount) {
+            Promise.resolve().then(() => {
+                const currentCount = normalizeCount(countWidget.value);
+                if (countWidget.value !== currentCount) {
+                    countWidget.value = currentCount;
+                }
+                notifyNodeWidgetChanged(node, countWidget, rawInput);
+            });
+        }
+        const r = orig?.call(this || countWidget, cleanCount, ...rest);
         syncSlots(node, mode);
         return r;
+    };
+
+    const origSerialize = countWidget.serializeValue;
+    countWidget.serializeValue = function () {
+        const raw = origSerialize ? origSerialize.apply(this || countWidget, arguments) : countWidget.value;
+        const cleanCount = normalizeCount(raw);
+        countWidget.value = cleanCount;
+        return cleanCount;
+    };
+}
+
+function hookNodeConfigure(node, mode) {
+    if (!node || node._dynConfigureHooked || typeof node.configure !== "function") return;
+    node._dynConfigureHooked = true;
+    const origConfigure = node.configure;
+    const legacyLen = mode === "single" ? 1 + MAX_LORAS * 3 : 1 + MAX_LORAS * 4;
+    const currentLen = legacyLen + 1;
+
+    node.configure = function (info) {
+        let patchedInfo = info;
+        let removedToggle = null;
+        if (this.widgets && Array.isArray(info?.widgets_values)) {
+            const toggleIdx = this.widgets.findIndex((w) => w && w.name === "toggle_all");
+            const toggleWidget = toggleIdx !== -1 ? this.widgets[toggleIdx] : null;
+            if (toggleWidget && toggleWidget._dynFallbackToggle) {
+                if (info.widgets_values.length < this.widgets.length) {
+                    removedToggle = this.widgets.splice(toggleIdx, 1)[0];
+                }
+            } else if (
+                toggleWidget &&
+                info.widgets_values.length === legacyLen &&
+                typeof info.widgets_values[2] === "string"
+            ) {
+                // Legacy workflow saved before toggle_all existed: [lora_count, enabled_01, lora_01, ...]
+                patchedInfo = {
+                    ...info,
+                    widgets_values: [true, ...info.widgets_values],
+                };
+            } else if (
+                toggleWidget &&
+                info.widgets_values.length === currentLen &&
+                typeof info.widgets_values[0] === "number" &&
+                typeof info.widgets_values[1] === "boolean" &&
+                typeof info.widgets_values[3] === "string"
+            ) {
+                // Workflow saved when toggle_all was below lora_count: [lora_count, toggle_all, enabled_01, lora_01, ...]
+                patchedInfo = {
+                    ...info,
+                    widgets_values: [
+                        info.widgets_values[1],
+                        info.widgets_values[0],
+                        ...info.widgets_values.slice(2),
+                    ],
+                };
+            }
+        }
+        try {
+            return origConfigure.call(this, patchedInfo);
+        } finally {
+            if (removedToggle && this.widgets && !this.widgets.includes(removedToggle)) {
+                this.widgets.push(removedToggle);
+            }
+            ensureToggleAllWidget(this);
+            hookCount(this, mode);
+            syncSlots(this, mode);
+            if (patchedInfo !== info && this.widgets) {
+                for (const w of this.widgets) {
+                    if (w && !w.hidden && w.type !== "hidden") {
+                        notifyNodeWidgetChanged(this, w, w.value);
+                    }
+                }
+            }
+        }
     };
 }
 
@@ -751,9 +1170,58 @@ function installHooks(nodeType, mode) {
         }
     };
 
+    const origOnWidgetChanged = nodeType.prototype.onWidgetChanged;
+    nodeType.prototype.onWidgetChanged = function (name, value, oldValue, widget) {
+        const w = widget || this.widgets?.find((x) => x && x.name === name);
+        if (!w || !w._dynNotifyingChange) {
+            if (name && name.startsWith("strength_")) {
+                const rounded = roundStrength(value);
+                if (typeof rounded === "number" && Number.isFinite(rounded)) {
+                    if (w && w.value !== rounded) w.value = rounded;
+                    if (value !== rounded) {
+                        const rawVal = value;
+                        value = rounded;
+                        Promise.resolve().then(() => {
+                            if (w) {
+                                const currentRounded = roundStrength(w.value);
+                                if (typeof currentRounded === "number" && Number.isFinite(currentRounded)) {
+                                    if (w.value !== currentRounded) w.value = currentRounded;
+                                    notifyNodeWidgetChanged(this, w, rawVal);
+                                }
+                            }
+                        });
+                    }
+                }
+            } else if (name === "lora_count") {
+                const cleanCount = normalizeCount(value);
+                if (w && w.value !== cleanCount) w.value = cleanCount;
+                if (value !== cleanCount) {
+                    const rawVal = value;
+                    value = cleanCount;
+                    Promise.resolve().then(() => {
+                        if (w) {
+                            const currentCount = normalizeCount(w.value);
+                            if (w.value !== currentCount) w.value = currentCount;
+                            notifyNodeWidgetChanged(this, w, rawVal);
+                        }
+                    });
+                }
+                syncSlots(this, mode);
+            } else if (name === "toggle_all" && !this._dynSyncingToggleAll) {
+                setAllVisibleSlotsEnabled(this, Boolean(value));
+            } else if (name && name.startsWith("enabled_") && !this._dynBatchToggling) {
+                syncToggleAllState(this);
+            }
+        }
+        if (origOnWidgetChanged) {
+            return origOnWidgetChanged.call(this, name, value, oldValue, widget);
+        }
+    };
+
     const onNodeCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
         const r = onNodeCreated?.apply(this, arguments);
+        hookNodeConfigure(this, mode);
         hookCount(this, mode);
         syncSlots(this, mode);
         return r;
@@ -773,10 +1241,17 @@ function installHooks(nodeType, mode) {
     const onConnectionsChange = nodeType.prototype.onConnectionsChange;
     nodeType.prototype.onConnectionsChange = function (type, index, isConnected, link_info, input_info) {
         const r = onConnectionsChange?.apply(this, arguments);
-        if (isConnected && type === 1) {
-            setTimeout(() => {
-                trySyncFromConnectedPreset(this, mode);
-            }, 50);
+        if (type === 1) {
+            if (isConnected) {
+                setTimeout(() => {
+                    trySyncFromConnectedPreset(this, mode);
+                }, 50);
+            } else {
+                const inputName = input_info?.name || this.inputs?.[index]?.name;
+                if (!inputName || inputName === "config_loras" || inputName === "load_loras") {
+                    this._lastAppliedPresetText = null;
+                }
+            }
         }
         return r;
     };
@@ -792,7 +1267,7 @@ function installHooks(nodeType, mode) {
                         const text = await navigator.clipboard.readText();
                         const slots = parsePresetText(text, mode);
                         if (slots && slots.length >= 1) {
-                            applySlotsToNode(this, mode, slots);
+                            applySlotsToNode(this, mode, filterApplicablePresetSlots(this, mode, slots));
                         } else {
                             alert("Clipboard does not contain a valid LoRA preset (minimum 1 LoRA required, e.g. '1 loaded:\\n...').");
                         }
@@ -808,7 +1283,7 @@ function installHooks(nodeType, mode) {
                     if (!text || !text.trim()) return;
                     const slots = parsePresetText(text, mode);
                     if (slots && slots.length >= 1) {
-                        applySlotsToNode(this, mode, slots);
+                        applySlotsToNode(this, mode, filterApplicablePresetSlots(this, mode, slots));
                     } else {
                         alert("Invalid LoRA preset format. Minimum 1 LoRA required (expected '<N> loaded:\\n...' with N >= 1).");
                     }
@@ -822,6 +1297,14 @@ function installHooks(nodeType, mode) {
     nodeType.prototype.onSerialize = function (data) {
         const r = onSerialize?.apply(this, arguments);
         if (this.widgets) {
+            if (Array.isArray(data?.widgets_values) && data.widgets_values.length === this.widgets.length) {
+                for (let i = this.widgets.length - 1; i >= 0; i--) {
+                    const w = this.widgets[i];
+                    if (w && w.serialize === false) {
+                        data.widgets_values.splice(i, 1);
+                    }
+                }
+            }
             let serializedIdx = 0;
             for (const w of this.widgets) {
                 if (!w) {
@@ -840,6 +1323,12 @@ function installHooks(nodeType, mode) {
                             data.widgets_values[serializedIdx] = serRounded;
                         }
                     }
+                } else if (w.name === "lora_count") {
+                    const cleanCount = normalizeCount(w.value);
+                    w.value = cleanCount;
+                    if (Array.isArray(data?.widgets_values) && data.widgets_values[serializedIdx] !== undefined) {
+                        data.widgets_values[serializedIdx] = normalizeCount(data.widgets_values[serializedIdx]);
+                    }
                 }
                 serializedIdx++;
             }
@@ -851,10 +1340,12 @@ function installHooks(nodeType, mode) {
     nodeType.prototype.onDrawForeground = function () {
         const r = onDrawForeground?.apply(this, arguments);
         const countWidget = this.widgets?.find((w) => w.name === "lora_count");
-        const count = parseInt(countWidget?.value, 10);
-        if (!Number.isNaN(count) && count !== this._dynLastCount) {
-            this._dynLastCount = count;
-            syncSlots(this, mode);
+        if (countWidget) {
+            const count = normalizeCount(countWidget.value);
+            if (count !== this._dynLastCount) {
+                this._dynLastCount = count;
+                syncSlots(this, mode);
+            }
         }
         return r;
     };
@@ -881,16 +1372,72 @@ app.registerExtension({
     nodeCreated(node) {
         const mode = NODES[node.comfyClass];
         if (!mode) return;
+        hookNodeConfigure(node, mode);
         hookCount(node, mode);
         syncSlots(node, mode);
     },
 });
 
+function findNodeByUniqueId(uniqueId) {
+    if (!uniqueId || !app.graph) return null;
+    const idStr = String(uniqueId);
+    const searchGraph = (graph, targetId) => {
+        if (!graph) return null;
+        const direct = graph.getNodeById?.(targetId) || graph._nodes?.find((n) => String(n.id) === targetId);
+        if (direct) return direct;
+        return null;
+    };
+
+    // ComfyUI UI 2.0 Subgraph unique_id format: "parentId:childId:..."
+    if (idStr.includes(":")) {
+        const parts = idStr.split(":");
+        let currentGraph = app.graph;
+        let currentNode = null;
+        for (let i = 0; i < parts.length; i++) {
+            currentNode = searchGraph(currentGraph, parts[i]);
+            if (!currentNode) break;
+            if (i < parts.length - 1) {
+                currentGraph = currentNode.subgraph || currentNode.innerGraph || null;
+                if (!currentGraph) {
+                    currentNode = null;
+                    break;
+                }
+            }
+        }
+        if (currentNode) return currentNode;
+    }
+
+    // Standard top-level lookup
+    const topNode = searchGraph(app.graph, idStr);
+    if (topNode) return topNode;
+
+    // Recursive fallback inside any loaded Subgraphs
+    const walkSubgraphs = (graph, visited = new Set()) => {
+        if (!graph || visited.has(graph)) return null;
+        visited.add(graph);
+        const nodes = graph._nodes || [];
+        for (const n of nodes) {
+            if (!n) continue;
+            if (String(n.id) === idStr) return n;
+            const sub = n.subgraph || n.innerGraph;
+            if (sub) {
+                const found = walkSubgraphs(sub, visited);
+                if (found) return found;
+            }
+        }
+        return null;
+    };
+    return walkSubgraphs(app.graph);
+}
+
 api.addEventListener("dynamic_lora_sync_ui", (event) => {
     const data = event.detail;
-    if (!data || !data.node_id || !data.slots || data.slots.length < 1) return;
-    const nodeId = String(data.node_id);
-    const node = app.graph?._nodes?.find((n) => String(n.id) === nodeId);
+    if (!data || !data.node_id || !Array.isArray(data.slots)) return;
+    const node = findNodeByUniqueId(data.node_id);
     if (!node) return;
-    applySlotsToNode(node, data.mode, data.slots);
+    if (data.slots.length < 1) {
+        setAllVisibleSlotsEnabled(node, false);
+        return;
+    }
+    applySlotsToNode(node, data.mode, data.slots, true);
 });
