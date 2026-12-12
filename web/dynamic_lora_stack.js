@@ -1430,11 +1430,45 @@ function findNodeByUniqueId(uniqueId) {
     return walkSubgraphs(app.graph);
 }
 
+function isConfigLorasActiveOnCanvas(node) {
+    if (!node || !Array.isArray(node.inputs)) return false;
+    const input = node.inputs.find((i) => i && (i.name === "config_loras" || i.name === "load_loras"));
+    if (!input || input.link == null) return false;
+
+    const graph = node.graph || app.graph;
+    const link = graph?.links?.[input.link];
+    const originNode = link
+        ? (graph?.getNodeById?.(link.origin_id) || graph?._nodes?.find((n) => String(n.id) === String(link.origin_id)))
+        : null;
+
+    if (
+        originNode &&
+        !NODES[originNode.comfyClass || originNode.type] &&
+        Array.isArray(originNode.widgets) &&
+        originNode.widgets.length > 0
+    ) {
+        let staticText = null;
+        for (const w of originNode.widgets) {
+            if (typeof w?.value === "string" && (w.value.includes("loaded:") || w.value.includes("loras applied"))) {
+                staticText = w.value;
+                break;
+            }
+        }
+        if (staticText === null && originNode.widgets.length === 1 && typeof originNode.widgets[0]?.value === "string") {
+            staticText = originNode.widgets[0].value;
+        }
+        if (staticText !== null && !staticText.replace(/\ufeff/g, "").trim()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 api.addEventListener("dynamic_lora_sync_ui", (event) => {
     const data = event.detail;
     if (!data || !data.node_id || !Array.isArray(data.slots)) return;
     const node = findNodeByUniqueId(data.node_id);
-    if (!node) return;
+    if (!node || !isConfigLorasActiveOnCanvas(node)) return;
     if (data.slots.length < 1) {
         setAllVisibleSlotsEnabled(node, false);
         return;
