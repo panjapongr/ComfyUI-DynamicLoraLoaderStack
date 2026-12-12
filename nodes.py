@@ -437,8 +437,27 @@ def _validate_manual_slot_loras(kwargs, strength_mode="single", has_active_confi
     return True
 
 
+def _prune_lora_cache(cache, active_names):
+    stale = [name for name in cache if name not in active_names]
+    for name in stale:
+        loader = cache.pop(name, None)
+        if loader is not None and hasattr(loader, "loaded_lora"):
+            loader.loaded_lora = None
+
+
+def _get_cached_lora_loader(cache, canonical_name):
+    loader = cache.get(canonical_name)
+    if loader is None:
+        loader = LoraLoader()
+        cache[canonical_name] = loader
+    return loader
+
+
 class DynamicLoraLoaderStack:
     """Load up to 50 LoRAs. One strength per slot, applied to model and CLIP."""
+
+    def __init__(self):
+        self._lora_loaders = {}
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -507,7 +526,12 @@ class DynamicLoraLoaderStack:
             if prev_err:
                 raise ValueError(f"DynamicLoraLoaderStack prev_loaded_loras error: {prev_err}")
 
-        loader = LoraLoader()
+        cache = getattr(self, "_lora_loaders", None)
+        if cache is None:
+            cache = {}
+            self._lora_loaders = cache
+
+        to_apply = []
         applied = []
 
         if preset_items is not None:
@@ -528,8 +552,7 @@ class DynamicLoraLoaderStack:
                 if strength == 0.0:
                     continue
 
-                model, clip = loader.load_lora(model, clip, canonical_name, strength, strength)
-                applied.append(f"{canonical_name},strength={strength:g}")
+                to_apply.append((canonical_name, strength))
                 slots_to_sync.append({
                     "index": slot_idx,
                     "enabled": True,
@@ -537,6 +560,12 @@ class DynamicLoraLoaderStack:
                     "strength": strength,
                 })
                 slot_idx += 1
+
+            _prune_lora_cache(cache, {name for name, _ in to_apply})
+            for canonical_name, strength in to_apply:
+                loader = _get_cached_lora_loader(cache, canonical_name)
+                model, clip = loader.load_lora(model, clip, canonical_name, strength, strength)
+                applied.append(f"{canonical_name},strength={strength:g}")
 
             uid = unique_id if unique_id is not None else kwargs.get("unique_id")
             if uid is not None and PromptServer is not None and hasattr(PromptServer, "instance") and PromptServer.instance is not None:
@@ -576,14 +605,22 @@ class DynamicLoraLoaderStack:
                     if not canonical_name or canonical_name == "None":
                         raise ValueError(f"lora_{n}: '{lora_name}' is not in ComfyUI's available LoRAs list.")
 
-                    model, clip = loader.load_lora(model, clip, canonical_name, strength, strength)
-                    applied.append(f"{canonical_name},strength={strength:g}")
+                    to_apply.append((canonical_name, strength))
+
+            _prune_lora_cache(cache, {name for name, _ in to_apply})
+            for canonical_name, strength in to_apply:
+                loader = _get_cached_lora_loader(cache, canonical_name)
+                model, clip = loader.load_lora(model, clip, canonical_name, strength, strength)
+                applied.append(f"{canonical_name},strength={strength:g}")
 
         return (model, clip, _merge_loaded(prev_loaded, applied))
 
 
 class DynamicLoraLoaderStackSplit:
     """Load up to 50 LoRAs with separate model and CLIP strength."""
+
+    def __init__(self):
+        self._lora_loaders = {}
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -652,7 +689,12 @@ class DynamicLoraLoaderStackSplit:
             if prev_err:
                 raise ValueError(f"DynamicLoraLoaderStackSplit prev_loaded_loras error: {prev_err}")
 
-        loader = LoraLoader()
+        cache = getattr(self, "_lora_loaders", None)
+        if cache is None:
+            cache = {}
+            self._lora_loaders = cache
+
+        to_apply = []
         applied = []
 
         if preset_items is not None:
@@ -675,12 +717,7 @@ class DynamicLoraLoaderStackSplit:
                 if strength_model == 0.0 and strength_clip == 0.0:
                     continue
 
-                model, clip = loader.load_lora(
-                    model, clip, canonical_name, strength_model, strength_clip
-                )
-                applied.append(
-                    f"{canonical_name},model={strength_model:g},clip={strength_clip:g}"
-                )
+                to_apply.append((canonical_name, strength_model, strength_clip))
                 slots_to_sync.append({
                     "index": slot_idx,
                     "enabled": True,
@@ -689,6 +726,16 @@ class DynamicLoraLoaderStackSplit:
                     "strength_clip": strength_clip,
                 })
                 slot_idx += 1
+
+            _prune_lora_cache(cache, {name for name, _, _ in to_apply})
+            for canonical_name, strength_model, strength_clip in to_apply:
+                loader = _get_cached_lora_loader(cache, canonical_name)
+                model, clip = loader.load_lora(
+                    model, clip, canonical_name, strength_model, strength_clip
+                )
+                applied.append(
+                    f"{canonical_name},model={strength_model:g},clip={strength_clip:g}"
+                )
 
             uid = unique_id if unique_id is not None else kwargs.get("unique_id")
             if uid is not None and PromptServer is not None and hasattr(PromptServer, "instance") and PromptServer.instance is not None:
@@ -731,12 +778,17 @@ class DynamicLoraLoaderStackSplit:
                     if not canonical_name or canonical_name == "None":
                         raise ValueError(f"lora_{n}: '{lora_name}' is not in ComfyUI's available LoRAs list.")
 
-                    model, clip = loader.load_lora(
-                        model, clip, canonical_name, strength_model, strength_clip
-                    )
-                    applied.append(
-                        f"{canonical_name},model={strength_model:g},clip={strength_clip:g}"
-                    )
+                    to_apply.append((canonical_name, strength_model, strength_clip))
+
+            _prune_lora_cache(cache, {name for name, _, _ in to_apply})
+            for canonical_name, strength_model, strength_clip in to_apply:
+                loader = _get_cached_lora_loader(cache, canonical_name)
+                model, clip = loader.load_lora(
+                    model, clip, canonical_name, strength_model, strength_clip
+                )
+                applied.append(
+                    f"{canonical_name},model={strength_model:g},clip={strength_clip:g}"
+                )
 
         return (model, clip, _merge_loaded(prev_loaded, applied))
 
