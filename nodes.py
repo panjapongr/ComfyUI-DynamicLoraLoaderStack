@@ -232,11 +232,15 @@ def _parse_preset(preset_str, is_config=False):
 
         if len(parts) == 2:
             param = parts[1]
-            if not param.startswith("strength="):
+            if "=" not in param:
                 return None, (
                     f"Invalid parameter on line {idx}: '{param}'. Expected 'strength=<number>'."
                 )
-            val_str = param[len("strength="):].strip()
+            k, val_str = [x.strip() for x in param.split("=", 1)]
+            if k != "strength":
+                return None, (
+                    f"Invalid parameter on line {idx}: '{param}'. Expected 'strength=<number>'."
+                )
             val, err = _validate_strength_value(val_str, idx, "strength")
             if err:
                 return None, err
@@ -402,11 +406,10 @@ def _base_inputs():
     return required, optional, hidden, loras
 
 
-def _validate_manual_slot_loras(kwargs, strength_mode="single", has_active_config=False):
-    available, ci_available = _get_available_loras_map()
-    count = _normalize_count(kwargs.get("lora_count", 5))
-    toggle_all = _normalize_bool(kwargs.get("toggle_all", True), default=True)
-
+def _validate_manual_slot_loras(kwargs):
+    # Pre-flight validation cannot see linked inputs (e.g. forceInput config_loras,
+    # or converted toggle_all/lora_count/enabled_XX). Always reject unsafe/traversal
+    # filenames here; allowlist availability is enforced at runtime in load_loras().
     for i in range(1, MAX_LORAS + 1):
         n = f"{i:02d}"
         lora_val = kwargs.get(f"lora_{n}")
@@ -414,27 +417,13 @@ def _validate_manual_slot_loras(kwargs, strength_mode="single", has_active_confi
             continue
         if _is_unsafe_lora_name(lora_val):
             return f"Security check failed on lora_{n}: '{lora_val}' contains unsafe characters or directory traversal."
-        if not has_active_config and toggle_all and i <= count:
-            if _normalize_bool(kwargs.get(f"enabled_{n}", True), default=True):
-                if strength_mode == "single":
-                    try:
-                        s = _round_strength(kwargs.get(f"strength_{n}", 1.0) or 0.0)
-                    except (TypeError, ValueError):
-                        s = 0.0
-                    if s == 0.0:
-                        continue
-                else:
-                    try:
-                        sm = _round_strength(kwargs.get(f"strength_model_{n}", 1.0) or 0.0)
-                        sc = _round_strength(kwargs.get(f"strength_clip_{n}", 1.0) or 0.0)
-                    except (TypeError, ValueError):
-                        continue
-                    if sm == 0.0 and sc == 0.0:
-                        continue
-                canonical = available.get(lora_val) or ci_available.get(lora_val.lower())
-                if not canonical or canonical == "None":
-                    return f"lora_{n}: '{lora_val}' is not in ComfyUI's available LoRAs list."
     return True
+
+
+def _normalize_preset_sync_text(preset_raw):
+    if preset_raw is None:
+        return ""
+    return str(preset_raw).replace("\ufeff", "").replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 def _prune_lora_cache(cache, active_names):
@@ -467,13 +456,11 @@ class DynamicLoraLoaderStack:
 
     @classmethod
     def VALIDATE_INPUTS(cls, **kwargs):
-        has_active_config = False
         config_loras = kwargs.get("config_loras")
         if config_loras is None:
             config_loras = kwargs.get("load_loras") or kwargs.get("loaded_loras")
         if config_loras is not None and isinstance(config_loras, str):
             if config_loras.replace("\ufeff", "").strip():
-                has_active_config = True
                 _, err = _parse_preset(config_loras, is_config=True)
                 if err:
                     return f"config_loras error: {err}"
@@ -485,7 +472,7 @@ class DynamicLoraLoaderStack:
                 if err:
                     return f"prev_loaded_loras error: {err}"
 
-        slot_check = _validate_manual_slot_loras(kwargs, strength_mode="single", has_active_config=has_active_config)
+        slot_check = _validate_manual_slot_loras(kwargs)
         if slot_check is not True:
             return slot_check
 
@@ -576,6 +563,7 @@ class DynamicLoraLoaderStack:
                             "node_id": str(uid),
                             "mode": "single",
                             "slots": slots_to_sync,
+                            "preset_text": _normalize_preset_sync_text(preset_raw),
                         },
                     )
                 except Exception:
@@ -630,13 +618,11 @@ class DynamicLoraLoaderStackSplit:
 
     @classmethod
     def VALIDATE_INPUTS(cls, **kwargs):
-        has_active_config = False
         config_loras = kwargs.get("config_loras")
         if config_loras is None:
             config_loras = kwargs.get("load_loras") or kwargs.get("loaded_loras")
         if config_loras is not None and isinstance(config_loras, str):
             if config_loras.replace("\ufeff", "").strip():
-                has_active_config = True
                 _, err = _parse_preset(config_loras, is_config=True)
                 if err:
                     return f"config_loras error: {err}"
@@ -648,7 +634,7 @@ class DynamicLoraLoaderStackSplit:
                 if err:
                     return f"prev_loaded_loras error: {err}"
 
-        slot_check = _validate_manual_slot_loras(kwargs, strength_mode="split", has_active_config=has_active_config)
+        slot_check = _validate_manual_slot_loras(kwargs)
         if slot_check is not True:
             return slot_check
 
@@ -746,6 +732,7 @@ class DynamicLoraLoaderStackSplit:
                             "node_id": str(uid),
                             "mode": "split",
                             "slots": slots_to_sync,
+                            "preset_text": _normalize_preset_sync_text(preset_raw),
                         },
                     )
                 except Exception:

@@ -51,8 +51,12 @@ function setWidgetVisible(widget, visible) {
 
 let activeLoraContext = null;
 
+function isLoraSlotWidget(w) {
+    return Boolean(w && typeof w.name === "string" && /^lora_\d+$/.test(w.name));
+}
+
 function trackLoraWidgetClick(widget, node) {
-    if (!widget || !widget.name || !widget.name.startsWith("lora_")) return;
+    if (!isLoraSlotWidget(widget)) return;
     activeLoraContext = {
         widget,
         node,
@@ -108,15 +112,40 @@ function hookCanvasProcessNodeWidgets() {
     const origProcess = CanvasClass.prototype.processNodeWidgets;
     if (origProcess) {
         CanvasClass.prototype.processNodeWidgets = function (node, pos, event, activeWidget) {
-            try {
-                if (node && node.widgets) {
-                    const w = activeWidget || findWidgetAtPos(node, pos);
-                    if (w && w.name && w.name.startsWith("lora_")) {
+            const isTrackedEvent = Boolean(
+                node &&
+                node.widgets &&
+                (NODES[node.comfyClass] || NODES[node.type]) &&
+                (!event || (event.type !== "pointermove" && event.type !== "mousemove" && event.type !== "wheel" && event.button !== 2))
+            );
+            if (isTrackedEvent) {
+                try {
+                    let w = activeWidget;
+                    if (!w && pos) {
+                        const yPos = Array.isArray(pos)
+                            ? pos[1]
+                            : (pos && typeof pos.y === "number" ? pos.y : pos?.[1]);
+                        if (typeof yPos === "number") {
+                            if (node.pos && typeof node.pos[1] === "number") {
+                                w = findWidgetAtPos(node, [0, yPos - node.pos[1]]);
+                            }
+                            if (!w) {
+                                w = findWidgetAtPos(node, [0, yPos]);
+                            }
+                        }
+                    }
+                    if (isLoraSlotWidget(w)) {
                         trackLoraWidgetClick(w, node);
                     }
-                }
-            } catch (e) {}
-            return origProcess.apply(this, arguments);
+                } catch (e) {}
+            }
+            const res = origProcess.apply(this, arguments);
+            if (isTrackedEvent && isLoraSlotWidget(res)) {
+                try {
+                    trackLoraWidgetClick(res, node);
+                } catch (e) {}
+            }
+            return res;
         };
     }
 }
@@ -126,8 +155,10 @@ function setupCanvasClickListener() {
     if (!canvasEl || canvasEl._dynListenerHooked) return;
     canvasEl._dynListenerHooked = true;
 
-    canvasEl.addEventListener("mousedown", (e) => {
+    const downEvent = typeof PointerEvent !== "undefined" ? "pointerdown" : "mousedown";
+    canvasEl.addEventListener(downEvent, (e) => {
         try {
+            if (e && e.button === 2) return;
             const canvas = app.canvas;
             if (!canvas) return;
             const gm = canvas.graph_mouse;
@@ -136,7 +167,7 @@ function setupCanvasClickListener() {
             const nodes = canvas.graph?._nodes;
             if (!nodes) return;
             for (const node of nodes) {
-                if (!node || !NODES[node.comfyClass || node.type]) continue;
+                if (!node || !(NODES[node.comfyClass] || NODES[node.type])) continue;
                 if (!node.pos || !node.size) continue;
                 if (
                     gm[0] >= node.pos[0] &&
@@ -146,7 +177,7 @@ function setupCanvasClickListener() {
                 ) {
                     const localY = gm[1] - node.pos[1];
                     const w = findWidgetAtPos(node, [0, localY]);
-                    if (w && w.name && w.name.startsWith("lora_")) {
+                    if (isLoraSlotWidget(w)) {
                         trackLoraWidgetClick(w, node);
                     }
                     break;
@@ -169,16 +200,19 @@ function hookLoraWidget(widget, node) {
     };
 }
 
+let highlightStylesInjected = false;
+
 function injectHighlightStyles() {
     if (typeof document === "undefined") return;
     const styleId = "dyn-lora-stack-menu-styles";
     try {
-        let style = document.getElementById(styleId);
-        if (!style) {
-            style = document.createElement("style");
-            style.id = styleId;
-            document.head.appendChild(style);
+        if (document.getElementById(styleId)) {
+            highlightStylesInjected = true;
+            return;
         }
+        highlightStylesInjected = false;
+        const style = document.createElement("style");
+        style.id = styleId;
         style.textContent = `
             .litecontextmenu .litemenu-entry.dyn-selected,
             .litecontextmenu .litemenu-entry.selected,
@@ -205,6 +239,8 @@ function injectHighlightStyles() {
                 display: none !important;
             }
         `;
+        document.head.appendChild(style);
+        highlightStylesInjected = true;
     } catch (e) {}
 }
 
@@ -225,114 +261,150 @@ function getElementTextOrValue(el) {
     return String(val || "").trim();
 }
 
-function focusSelectedOption(menu, targetValue) {
+const _EXT_RE = /\.(safetensors|pt|ckpt|bin)$/i;
+
+function clearEntryHighlight(el) {
+    if (!el) return;
+    el.classList.remove("dyn-selected", "selected", "highlighted");
+    try {
+        el.style.removeProperty("background-color");
+        el.style.removeProperty("color");
+        el.style.removeProperty("font-weight");
+        el.style.removeProperty("border-left");
+        el.style.removeProperty("padding-left");
+    } catch (e) {}
+}
+
+function findScrollParent(targetEntry, root) {
+    let scrollParent = targetEntry?.parentElement;
+    while (scrollParent && scrollParent !== document.body && scrollParent !== root) {
+        try {
+            const overflowY = window.getComputedStyle(scrollParent).overflowY;
+            if (overflowY === "auto" || overflowY === "scroll") {
+                break;
+            }
+        } catch (e) {
+            break;
+        }
+        scrollParent = scrollParent.parentElement;
+    }
+    if (!scrollParent || scrollParent === document.body) {
+        scrollParent = root;
+    }
+    return scrollParent;
+}
+
+function isEntryVisibleInScroll(entry, container) {
+    if (!entry || !container) return false;
+    if (!(container.scrollHeight > container.clientHeight)) return true;
+    try {
+        if (
+            typeof entry.getBoundingClientRect === "function" &&
+            typeof container.getBoundingClientRect === "function"
+        ) {
+            const er = entry.getBoundingClientRect();
+            const cr = container.getBoundingClientRect();
+            if (cr.height > 0 && er.height > 0) {
+                return er.top >= cr.top && er.bottom <= cr.bottom;
+            }
+        }
+    } catch (e) {}
+    const top = entry.offsetTop;
+    const height = entry.offsetHeight || 20;
+    const viewTop = container.scrollTop;
+    return top >= viewTop && top + height <= viewTop + container.clientHeight;
+}
+
+function focusSelectedOption(menu, targetValue, isRetry = false) {
     if (!menu || !menu.root || !targetValue) return;
+    const root = menu.root;
+    if (isRetry && root.isConnected === false) return;
     const targetStr = String(targetValue).trim();
     if (!targetStr || targetStr.toLowerCase() === "none") return;
 
     try {
         injectHighlightStyles();
-        const root = menu.root;
-        let entries = root.querySelectorAll(".litemenu-entry");
-        if (!entries || entries.length === 0) {
-            entries = root.querySelectorAll("[data-value], li, div");
-        }
-        if (!entries || entries.length === 0) return;
-
-        const targetNorm = targetStr.replace(/\\/g, "/").toLowerCase();
-        const targetNormNoExt = targetNorm.replace(/\.(safetensors|pt|ckpt|bin)$/i, "");
-        const targetBase = targetNormNoExt.split("/").pop();
 
         let targetEntry = null;
-
-        // Pass 1: exact match
-        for (const el of entries) {
-            const rawVal = getElementTextOrValue(el);
-            if (!rawVal) continue;
-            const textNorm = rawVal.replace(/\\/g, "/").toLowerCase();
-            if (textNorm === targetNorm) {
-                targetEntry = el;
-                break;
+        if (
+            isRetry &&
+            menu._dynFocusedEntry &&
+            menu._dynFocusedEntry.isConnected !== false &&
+            root.contains(menu._dynFocusedEntry)
+        ) {
+            targetEntry = menu._dynFocusedEntry;
+        } else {
+            let entries = root.querySelectorAll(".litemenu-entry");
+            if (!entries || entries.length === 0) {
+                entries = root.querySelectorAll("[data-value], li, div");
             }
-        }
+            if (!entries || entries.length === 0) return;
 
-        // Pass 2: exact match ignoring extension
-        if (!targetEntry) {
+            const targetNorm = targetStr.replace(/\\/g, "/").toLowerCase();
+            const targetNormNoExt = targetNorm.replace(_EXT_RE, "");
+            const targetSlashSuffix = "/" + targetNorm;
+            const targetNoExtSlashSuffix = "/" + targetNormNoExt;
+            const targetBase = targetNormNoExt.split("/").pop();
+
+            let noExtMatch = null;
+            let subpathMatch = null;
+            let baseMatch = null;
+
+            // Single-pass matching preserving 4-tier priority: exact -> no-ext -> subpath -> basename
             for (const el of entries) {
                 const rawVal = getElementTextOrValue(el);
                 if (!rawVal) continue;
                 const textNorm = rawVal.replace(/\\/g, "/").toLowerCase();
-                const textNormNoExt = textNorm.replace(/\.(safetensors|pt|ckpt|bin)$/i, "");
-                if (textNormNoExt === targetNormNoExt) {
+                if (textNorm === targetNorm) {
                     targetEntry = el;
                     break;
+                }
+                if (!noExtMatch) {
+                    const textNormNoExt = textNorm.replace(_EXT_RE, "");
+                    if (textNormNoExt === targetNormNoExt) {
+                        noExtMatch = el;
+                    } else if (
+                        !subpathMatch &&
+                        (textNorm.endsWith(targetSlashSuffix) ||
+                            targetNorm.endsWith("/" + textNorm) ||
+                            textNormNoExt.endsWith(targetNoExtSlashSuffix) ||
+                            targetNormNoExt.endsWith("/" + textNormNoExt))
+                    ) {
+                        subpathMatch = el;
+                    } else if (!subpathMatch && !baseMatch && targetBase) {
+                        const valBase = textNormNoExt.split("/").pop();
+                        if (valBase === targetBase) {
+                            baseMatch = el;
+                        }
+                    }
                 }
             }
-        }
 
-        // Pass 3: subpath match (with or without extension)
-        if (!targetEntry) {
-            for (const el of entries) {
-                const rawVal = getElementTextOrValue(el);
-                if (!rawVal) continue;
-                const textNorm = rawVal.replace(/\\/g, "/").toLowerCase();
-                const textNormNoExt = textNorm.replace(/\.(safetensors|pt|ckpt|bin)$/i, "");
-                if (
-                    textNorm.endsWith("/" + targetNorm) ||
-                    targetNorm.endsWith("/" + textNorm) ||
-                    textNormNoExt.endsWith("/" + targetNormNoExt) ||
-                    targetNormNoExt.endsWith("/" + textNormNoExt)
-                ) {
-                    targetEntry = el;
-                    break;
-                }
-            }
-        }
-
-        // Pass 4: basename match fallback
-        if (!targetEntry && targetBase) {
-            for (const el of entries) {
-                const rawVal = getElementTextOrValue(el);
-                if (!rawVal) continue;
-                const textNormNoExt = rawVal.replace(/\\/g, "/").toLowerCase().replace(/\.(safetensors|pt|ckpt|bin)$/i, "");
-                const valBase = textNormNoExt.split("/").pop();
-                if (valBase === targetBase) {
-                    targetEntry = el;
-                    break;
-                }
+            if (!targetEntry) {
+                targetEntry = noExtMatch || subpathMatch || baseMatch;
             }
         }
 
         if (targetEntry) {
-            // Remove previous highlight on all siblings
-            for (const el of entries) {
-                el.classList.remove("dyn-selected", "selected", "highlighted");
-                try {
-                    el.style.removeProperty("background-color");
-                    el.style.removeProperty("color");
-                    el.style.removeProperty("font-weight");
-                    el.style.removeProperty("border-left");
-                    el.style.removeProperty("padding-left");
-                } catch (e) {}
+            const alreadyHighlighted = targetEntry.classList.contains("dyn-selected");
+            const scrollParent = findScrollParent(targetEntry, root);
+
+            // Fast path on retries: if already highlighted and still visible inside scroll viewport, skip DOM writes & reflow
+            if (isRetry && menu._dynScrolledAfterLayout && alreadyHighlighted && isEntryVisibleInScroll(targetEntry, scrollParent)) {
+                return;
+            }
+
+            if (!alreadyHighlighted) {
+                // Clear highlight only on previously highlighted entries (O(1) instead of scanning all siblings)
+                const prevHighlighted = root.querySelectorAll(".dyn-selected, .selected, .highlighted");
+                for (const el of prevHighlighted) {
+                    if (el !== targetEntry) {
+                        clearEntryHighlight(el);
+                    }
+                }
             }
 
             // Scroll target into view
-            let scrollParent = targetEntry.parentElement;
-            while (scrollParent && scrollParent !== document.body && scrollParent !== root) {
-                try {
-                    const overflowY = window.getComputedStyle(scrollParent).overflowY;
-                    if (overflowY === "auto" || overflowY === "scroll") {
-                        break;
-                    }
-                } catch (e) {
-                    break;
-                }
-                scrollParent = scrollParent.parentElement;
-            }
-            if (!scrollParent || scrollParent === document.body) {
-                scrollParent = root;
-            }
-
             if (scrollParent && scrollParent.scrollHeight > scrollParent.clientHeight) {
                 const targetTop = targetEntry.offsetTop;
                 const parentHeight = scrollParent.clientHeight;
@@ -347,19 +419,26 @@ function focusSelectedOption(menu, targetValue) {
                 });
             }
 
-            // Apply highlight classes and inline styles for maximum compatibility
-            targetEntry.classList.add("dyn-selected", "selected", "highlighted");
-            try {
-                targetEntry.style.setProperty("background-color", "#2563eb", "important");
-                targetEntry.style.setProperty("color", "#ffffff", "important");
-                targetEntry.style.setProperty("font-weight", "600", "important");
-                targetEntry.style.setProperty("border-left", "4px solid #60a5fa", "important");
-                targetEntry.style.setProperty("padding-left", "8px", "important");
-                const children = targetEntry.querySelectorAll("*");
-                for (const child of children) {
-                    child.style.setProperty("color", "#ffffff", "important");
-                }
-            } catch (e) {}
+            if (!alreadyHighlighted) {
+                // Apply highlight classes and inline styles for maximum compatibility
+                targetEntry.classList.add("dyn-selected", "selected", "highlighted");
+                try {
+                    targetEntry.style.setProperty("background-color", "#2563eb", "important");
+                    targetEntry.style.setProperty("color", "#ffffff", "important");
+                    targetEntry.style.setProperty("font-weight", "600", "important");
+                    targetEntry.style.setProperty("border-left", "4px solid #60a5fa", "important");
+                    targetEntry.style.setProperty("padding-left", "8px", "important");
+                    const children = targetEntry.querySelectorAll("*");
+                    for (const child of children) {
+                        child.style.setProperty("color", "#ffffff", "important");
+                    }
+                } catch (e) {}
+            }
+
+            menu._dynFocusedEntry = targetEntry;
+            if (isRetry && (root.offsetHeight !== 0 || (scrollParent && scrollParent.scrollHeight > scrollParent.clientHeight))) {
+                menu._dynScrolledAfterLayout = true;
+            }
 
             if (typeof targetEntry.focus === "function") {
                 try {
@@ -395,13 +474,16 @@ function installContextMenuFocusHook() {
 
             if (!targetValue && options && options.event) {
                 const canvas = app.canvas || (typeof LGraphCanvas !== "undefined" && LGraphCanvas.active_canvas);
-                const currNode = canvas?.current_node || canvas?.node_over || canvas?.selected_nodes?.[0];
-                if (currNode && NODES[currNode.comfyClass || currNode.type] && currNode.pos) {
+                const firstSelected = canvas?.selected_nodes
+                    ? (Array.isArray(canvas.selected_nodes) ? canvas.selected_nodes[0] : Object.values(canvas.selected_nodes)[0])
+                    : null;
+                const currNode = canvas?.current_node || canvas?.node_over || firstSelected;
+                if (currNode && (NODES[currNode.comfyClass] || NODES[currNode.type]) && currNode.pos) {
                     const gm = canvas.graph_mouse;
                     if (gm) {
                         const localY = gm[1] - currNode.pos[1];
                         const w = findWidgetAtPos(currNode, [0, localY]);
-                        if (w && w.name && w.name.startsWith("lora_")) {
+                        if (isLoraSlotWidget(w)) {
                             targetValue = w.value;
                         }
                     }
@@ -409,20 +491,26 @@ function installContextMenuFocusHook() {
             }
 
             if (targetValue && targetValue !== "None") {
-                focusSelectedOption(instance, targetValue);
+                focusSelectedOption(instance, targetValue, false);
                 requestAnimationFrame(() => {
                     try {
-                        focusSelectedOption(instance, targetValue);
+                        if (instance?.root?.isConnected !== false) {
+                            focusSelectedOption(instance, targetValue, true);
+                        }
                     } catch (e) {}
                 });
                 setTimeout(() => {
                     try {
-                        focusSelectedOption(instance, targetValue);
+                        if (instance?.root?.isConnected !== false) {
+                            focusSelectedOption(instance, targetValue, true);
+                        }
                     } catch (e) {}
                 }, 50);
                 setTimeout(() => {
                     try {
-                        focusSelectedOption(instance, targetValue);
+                        if (instance?.root?.isConnected !== false) {
+                            focusSelectedOption(instance, targetValue, true);
+                        }
                     } catch (e) {}
                 }, 150);
             }
@@ -957,33 +1045,115 @@ function applySlotsToNode(node, mode, slots, fromBackend = false) {
     app.canvas?.setDirty(true, true);
 }
 
+function normalizePresetSyncText(text) {
+    if (typeof text !== "string") return "";
+    return text.replace(/\ufeff/g, "").replace(/\r\n?/g, "\n").trim();
+}
+
+function resolveConfigLorasSource(node) {
+    if (!node || !Array.isArray(node.inputs)) {
+        return { active: false, isStatic: false, staticText: null, rawText: null, originNode: null };
+    }
+    const input = node.inputs.find((i) => i && (i.name === "config_loras" || i.name === "load_loras"));
+    if (!input || input.link == null) {
+        return { active: false, isStatic: false, staticText: null, rawText: null, originNode: null };
+    }
+
+    const graph = node.graph || app.graph;
+    const resolveLinkOrigin = (linkId) => {
+        const link = graph?.links?.[linkId];
+        if (!link) return null;
+        return (
+            graph?.getNodeById?.(link.origin_id) ||
+            graph?._nodes?.find((n) => n && String(n.id) === String(link.origin_id)) ||
+            null
+        );
+    };
+
+    let originNode = resolveLinkOrigin(input.link);
+    const visited = new Set([node]);
+    let steps = 0;
+
+    while (originNode && steps < 64) {
+        steps++;
+        if (visited.has(originNode)) {
+            return { active: false, isStatic: false, staticText: null, rawText: null, originNode: null };
+        }
+        visited.add(originNode);
+
+        // Mode 2 = Muted (Never): ComfyUI drops link -> backend receives config_loras=None
+        if (originNode.mode === 2) {
+            return { active: false, isStatic: false, staticText: null, rawText: null, originNode: null };
+        }
+
+        // Mode 4 = Bypassed: follow matching connected STRING pass-through input, else link is dropped
+        if (originNode.mode === 4) {
+            const passInput = Array.isArray(originNode.inputs)
+                ? originNode.inputs.find(
+                    (inp) =>
+                        inp &&
+                        inp.link != null &&
+                        (!inp.type || inp.type === "STRING" || inp.type === "*" || String(inp.type).toUpperCase().includes("STRING"))
+                )
+                : null;
+            if (!passInput) {
+                return { active: false, isStatic: false, staticText: null, rawText: null, originNode: null };
+            }
+            originNode = resolveLinkOrigin(passInput.link);
+            continue;
+        }
+        break;
+    }
+
+    if (!originNode || steps >= 64) {
+        return { active: false, isStatic: false, staticText: null, rawText: null, originNode: null };
+    }
+
+    // Upstream stack nodes produce loaded_loras dynamically at backend runtime
+    if (NODES[originNode.comfyClass || originNode.type]) {
+        return { active: true, isStatic: false, staticText: null, rawText: null, originNode };
+    }
+
+    // Nodes with connected inputs transform upstream data dynamically at backend runtime
+    const hasConnectedInputs =
+        Array.isArray(originNode.inputs) && originNode.inputs.some((inp) => inp && inp.link != null);
+    if (hasConnectedInputs) {
+        return { active: true, isStatic: false, staticText: null, rawText: null, originNode };
+    }
+
+    // Pure static string node: exactly 1 active/serialized string widget (no extra selector/transform widgets)
+    const activeWidgets = Array.isArray(originNode.widgets)
+        ? originNode.widgets.filter((w) => w && !w.hidden && w.type !== "hidden" && w.serialize !== false)
+        : [];
+    if (activeWidgets.length === 1 && typeof activeWidgets[0].value === "string") {
+        const rawText = activeWidgets[0].value;
+        const cleanedText = normalizePresetSyncText(rawText);
+        return {
+            active: cleanedText.length > 0,
+            isStatic: true,
+            staticText: cleanedText,
+            rawText,
+            originNode,
+        };
+    }
+
+    // Multi-widget / dynamic nodes (e.g. String Switch, String Replace, String Concatenate): do not guess pre-run
+    return { active: true, isStatic: false, staticText: null, rawText: null, originNode };
+}
+
 function trySyncFromConnectedPreset(node, mode) {
     if (!node || !node.inputs || node._dynSyncingPreset) return;
     node._dynSyncingPreset = true;
     try {
-        const input = node.inputs.find((i) => i.name === "config_loras" || i.name === "load_loras");
-        if (!input || input.link == null) return;
-        const graph = node.graph || app.graph;
-        const link = graph?.links?.[input.link];
-        if (!link) return;
-        const originNode = graph?.getNodeById?.(link.origin_id) || graph?._nodes?.find((n) => String(n.id) === String(link.origin_id));
-        if (!originNode || originNode === node) return;
-        // Upstream stack nodes produce loaded_loras at backend runtime, not from a preset text widget
-        if (NODES[originNode.comfyClass || originNode.type]) return;
-
-        let text = null;
-        if (originNode.widgets) {
-            for (const w of originNode.widgets) {
-                if (typeof w.value === "string" && (w.value.includes("loaded:") || w.value.includes("loras applied"))) {
-                    text = w.value;
-                    break;
-                }
+        const source = resolveConfigLorasSource(node);
+        if (!source.isStatic || !source.originNode) {
+            if (!source.active) {
+                node._lastAppliedPresetText = null;
             }
-            if (text === null && originNode.widgets[0] && typeof originNode.widgets[0].value === "string") {
-                text = originNode.widgets[0].value;
-            }
+            return;
         }
 
+        const originNode = source.originNode;
         if (originNode.widgets) {
             if (!originNode._dynStackTargets) {
                 originNode._dynStackTargets = new Map();
@@ -1017,15 +1187,14 @@ function trySyncFromConnectedPreset(node, mode) {
         }
 
         // If input is empty, blank, or whitespace, treat as not connected (keep existing manual slots & toggle_all)
-        const cleanedText = typeof text === "string" ? text.replace(/\ufeff/g, "").trim() : "";
-        if (!cleanedText) {
+        if (!source.staticText) {
             node._lastAppliedPresetText = null;
             return;
         }
 
-        if (text !== node._lastAppliedPresetText) {
-            node._lastAppliedPresetText = text;
-            const slots = parsePresetText(text, mode);
+        if (source.staticText !== node._lastAppliedPresetText) {
+            node._lastAppliedPresetText = source.staticText;
+            const slots = parsePresetText(source.rawText, mode);
             // Minimum config_loras is 1 LoRA
             if (slots && slots.length >= 1) {
                 const applicable = filterApplicablePresetSlots(node, mode, slots);
@@ -1154,7 +1323,7 @@ function installHooks(nodeType, mode) {
         try {
             if (this.widgets && pos) {
                 for (const w of this.widgets) {
-                    if (!w || !w.name || !w.name.startsWith("lora_") || w.hidden) continue;
+                    if (!isLoraSlotWidget(w) || w.hidden) continue;
                     if (w.last_y != null) {
                         const h = w.computeSize ? w.computeSize()[1] : (typeof LiteGraph !== "undefined" ? LiteGraph.NODE_WIDGET_HEIGHT : 20);
                         if (pos[1] >= w.last_y && pos[1] <= w.last_y + (h || 20)) {
@@ -1372,6 +1541,12 @@ app.registerExtension({
     nodeCreated(node) {
         const mode = NODES[node.comfyClass];
         if (!mode) return;
+        try {
+            injectHighlightStyles();
+            installContextMenuFocusHook();
+            hookCanvasProcessNodeWidgets();
+            setupCanvasClickListener();
+        } catch (e) {}
         hookNodeConfigure(node, mode);
         hookCount(node, mode);
         syncSlots(node, mode);
@@ -1430,34 +1605,12 @@ function findNodeByUniqueId(uniqueId) {
     return walkSubgraphs(app.graph);
 }
 
-function isConfigLorasActiveOnCanvas(node) {
-    if (!node || !Array.isArray(node.inputs)) return false;
-    const input = node.inputs.find((i) => i && (i.name === "config_loras" || i.name === "load_loras"));
-    if (!input || input.link == null) return false;
-
-    const graph = node.graph || app.graph;
-    const link = graph?.links?.[input.link];
-    const originNode = link
-        ? (graph?.getNodeById?.(link.origin_id) || graph?._nodes?.find((n) => String(n.id) === String(link.origin_id)))
-        : null;
-
-    if (
-        originNode &&
-        !NODES[originNode.comfyClass || originNode.type] &&
-        Array.isArray(originNode.widgets) &&
-        originNode.widgets.length > 0
-    ) {
-        let staticText = null;
-        for (const w of originNode.widgets) {
-            if (typeof w?.value === "string" && (w.value.includes("loaded:") || w.value.includes("loras applied"))) {
-                staticText = w.value;
-                break;
-            }
-        }
-        if (staticText === null && originNode.widgets.length === 1 && typeof originNode.widgets[0]?.value === "string") {
-            staticText = originNode.widgets[0].value;
-        }
-        if (staticText !== null && !staticText.replace(/\ufeff/g, "").trim()) {
+function shouldApplyBackendSync(node, data) {
+    if (!node || !NODES[node.comfyClass || node.type]) return false;
+    const source = resolveConfigLorasSource(node);
+    if (!source.active) return false;
+    if (source.isStatic && typeof data?.preset_text === "string") {
+        if (normalizePresetSyncText(data.preset_text) !== source.staticText) {
             return false;
         }
     }
@@ -1468,7 +1621,7 @@ api.addEventListener("dynamic_lora_sync_ui", (event) => {
     const data = event.detail;
     if (!data || !data.node_id || !Array.isArray(data.slots)) return;
     const node = findNodeByUniqueId(data.node_id);
-    if (!node || !isConfigLorasActiveOnCanvas(node)) return;
+    if (!shouldApplyBackendSync(node, data)) return;
     if (data.slots.length < 1) {
         setAllVisibleSlotsEnabled(node, false);
         return;
