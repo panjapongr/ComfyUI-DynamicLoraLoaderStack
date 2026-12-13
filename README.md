@@ -6,6 +6,8 @@ You can **toggle each LoRA on or off without setting it to None**, and set a **d
 
 ![Chain Dynamic LoRA Loader Stack](docs/screenshot1.jpg)
 
+![Latest Dynamic LoRA Loader Stack](docs/screenshot2.jpg)
+
 Two nodes ship together. One install from ComfyUI Manager gives you both.
 
 | Node | Strength |
